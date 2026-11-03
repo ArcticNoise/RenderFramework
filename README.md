@@ -24,7 +24,7 @@ Warnings are errors. The libraries compile without exceptions and without RTTI. 
 | --- | --- |
 | `Rendering.Core` | Scene, commands, batching. No OpenGL and no ECS. |
 | `Rendering.ECS` | Reads an ECSFramework world and fills a `RenderScene`. |
-| `Rendering.Backend.OpenGL` | OpenGL 4.1 core, plus the window, input, and context layer. On Linux the static library also links X11. On Windows it links `user32`. |
+| `Rendering.Backend.OpenGL` | OpenGL 4.1 core, plus the window, input, and context layer. On Linux the static library links `libX11` and `libGL`. On Windows it links `user32`, `gdi32`, and `opengl32`. |
 
 Public headers are under `include/rf/`. `include/rf/rf.hpp` includes every public header that does not include `<ecs/...>`. `include/rf/ecs/sprite_renderer.hpp`, `scene_binding.hpp`, and `extract_sprites.hpp` include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. `extract.hpp` is in the umbrella.
 
@@ -50,4 +50,6 @@ The hook is `tools/githooks/pre-commit`. On staged C++ it runs clang-format and 
 
 ## Tests
 
-Core and ECS tests are headless and assert on the command stream. Window tests open a hidden X11 window, poll, and destroy. They run when `DISPLAY` is set, including under Xvfb, and skip when it is unset. A create with no display returns `BackendFailure`. They do not create a GL context. Later backend tests will use an offscreen OpenGL 4.1 context. On Linux that is a GLX pbuffer. Set `LIBGL_ALWAYS_SOFTWARE=1` so Mesa uses llvmpipe.
+Core and ECS tests are headless and assert on the command stream. Window tests open a hidden X11 window, poll, and destroy. They run when `DISPLAY` is set, including under Xvfb, and skip when it is unset. A window create with no display returns `BackendFailure`. Those tests do not create a GL context.
+
+Context tests create an offscreen OpenGL 4.1 core context. On Linux that is a GLX pbuffer. They skip when `DISPLAY` is unset or when a 4.1 core context cannot be created. A context create with no display returns `BackendFailure`. Set `LIBGL_ALWAYS_SOFTWARE=1` so Mesa uses llvmpipe. The test then requires `llvmpipe` in `GL_RENDERER`.

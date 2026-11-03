@@ -53,12 +53,18 @@ add_library(Rendering.ECS STATIC
 set(RF_GL_PLATFORM_SOURCES
     src/gl/platform/event_queue.cpp
     src/gl/platform/gl_context.cpp
+    src/gl/platform/gl_version.cpp
     src/gl/platform/utf8.cpp
     src/gl/platform/window.cpp)
 if(WIN32)
-    list(APPEND RF_GL_PLATFORM_SOURCES src/gl/platform/window_win32.cpp)
+    list(APPEND RF_GL_PLATFORM_SOURCES
+        src/gl/platform/gl_context_win32.cpp
+        src/gl/platform/window_win32.cpp)
 elseif(UNIX)
-    list(APPEND RF_GL_PLATFORM_SOURCES src/gl/platform/window_x11.cpp)
+    list(APPEND RF_GL_PLATFORM_SOURCES
+        src/gl/platform/gl_context_x11.cpp
+        src/gl/platform/window_x11.cpp
+        src/gl/platform/x11_error.cpp)
 else()
     message(FATAL_ERROR "Rendering.Backend.OpenGL has no window for this platform")
 endif()
@@ -75,10 +81,12 @@ target_link_libraries(Rendering.Core PUBLIC Threads::Threads)
 target_link_libraries(Rendering.ECS PUBLIC Rendering.Core)
 target_link_libraries(Rendering.Backend.OpenGL PUBLIC Rendering.Core)
 if(WIN32)
-    target_link_libraries(Rendering.Backend.OpenGL PRIVATE user32)
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(Rendering.Backend.OpenGL PUBLIC user32 gdi32 OpenGL::GL)
 elseif(UNIX)
     find_package(X11 REQUIRED)
-    target_link_libraries(Rendering.Backend.OpenGL PUBLIC X11::X11)
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(Rendering.Backend.OpenGL PUBLIC X11::X11 OpenGL::GL)
 endif()
 
 # Pin a739570b36535030a8b6eadec13f26767a5c1464. The alias is created by that

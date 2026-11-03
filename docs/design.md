@@ -18,7 +18,7 @@ Rendering.Backend.OpenGL  -->  Rendering.Core
 | `Rendering.ECS` | `rf::ecs` | Components, the Late-phase system, and extraction from an ECSFramework `World` into a `RenderScene`. |
 | `Rendering.Backend.OpenGL` | `rf::gl`, `rf::platform` | The OpenGL device that consumes a `CommandStream`, the GL function loader, and the platform layer (window, events, input, GL context). |
 
-`rf::platform` is not its own CMake target. It is compiled into `Rendering.Backend.OpenGL`. It moves to a separate target only when a second backend needs the same window code. Public headers under `include/rf/platform/` do not include Win32, X11, or OpenGL headers.
+`rf::platform` is not its own CMake target. It is compiled into `Rendering.Backend.OpenGL`. It moves to a separate target only when a second backend needs the same window code. Public headers under `include/rf/platform/` do not include Win32, X11, or OpenGL headers. On Linux the backend links `libX11` and `libGL`. On Windows it links `user32`, `gdi32`, and `opengl32`.
 
 Core does not include `src/gl` or `<ecs/...>`. The ECS module does not include OpenGL. The backend does not include `<ecs/...>`.
 
@@ -929,23 +929,32 @@ public:
 private:
     struct Native;
     Native* native_;
+
+    EStatus open_native(const GlContextDesc& desc);
+    void close_native();
+    EStatus bind_native();
 };
 ```
 
-The header includes `EStatus.hpp` and forward-declares `Window` and `GlContextDesc`. Copy is deleted. Move transfers the context. A moved-from context is empty. The destructor calls `destroy` and does not throw.
+The header includes `EStatus.hpp` and forward-declares `Window` and `GlContextDesc`. Copy is deleted. Move transfers the context. A moved-from context is empty. The destructor calls `destroy` and does not throw. Private methods open, bind, and close the native context. They are not a second public type.
 
-Opening the 4.1 context is a later step. These checks run now, and they do not open a display.
+`create` checks, in order. The first failure returns and leaves the context closed, except check 1, which leaves the open context as it was.
 
 1. This context is already open is `InvalidArgument`.
-2. `major != 4` or `minor < 1` is `Unsupported`. A request of 4.1, or of 4 with a higher minor, passes.
-3. `core_profile == false` is `Unsupported`. `debug` is not a check.
+2. `major != 4` or `minor < 1` is `Unsupported`. A request of 4.1, or of 4 with a higher minor, passes. The display is not opened.
+3. `core_profile == false` is `Unsupported`. `debug` is not a check. The display is not opened.
 4. `offscreen == false` and `window == nullptr` is `InvalidArgument`. The pointer is not dereferenced.
 5. `offscreen == true` and (`offscreen_width == 0`, `offscreen_height == 0`, or either extent `> 65535`) is `InvalidArgument`. The window pointer is not read.
-6. Otherwise `create` returns `Unsupported` and leaves the context closed.
+6. `offscreen == false` is `Unsupported`. v1 does not create a context on a window drawable, and it does not adopt a foreign `HWND` or X window. The pointer is not dereferenced. `Window::swap` stays `Unsupported`.
+7. Otherwise an offscreen context is opened. The window pointer is not read.
 
-`make_current` on a context that is not open is `Unsupported`. `destroy` on a context that is not open is `Ok`. A second `destroy` is `Ok`.
+`offscreen == true` ignores the window pointer. Linux opens its own X display and creates a GLX pbuffer (`GLX_PBUFFER_BIT`, no mapped window, no EGL) with `glXCreateContextAttribsARB` at the requested core version. `XOpenDisplay` is retried when the server resets after its last client disconnects. Windows creates a hidden window (no `WS_VISIBLE`) and a WGL context with `wglCreateContextAttribsARB`. That hidden window is the reliable WGL path. `debug == true` requests a debug context. `debug == false` does not.
 
-When context creation is present, `offscreen == true` ignores the window pointer. Linux creates a GLX pbuffer. Windows creates a hidden window, which is the reliable WGL path. v1 does not accept a foreign `HWND` or X window.
+The display or device cannot be opened, GLX or WGL cannot create the context, the driver's pbuffer or window limit rejects the size, the context is not a core profile, or the reported version is below the request: `BackendFailure`. Nothing is left open. An allocation failure is `OutOfMemory`. A reported core version higher than the request, and at least 4.1, is success. Mesa may report `4.5 (Core Profile)` for a 4.1 request.
+
+A successful `create` does not leave the new context current. It may clear the calling thread's current context while it reads the version.
+
+`make_current` on a context that is not open is `Unsupported`. On an open context it binds the pbuffer, or the hidden window, and returns `Ok`. A second `make_current` is `Ok`. The bind fails as `BackendFailure` and leaves the context open. `destroy` on a context that is not open is `Ok`. `destroy` of an open context unbinds it when it is current, releases the native objects, and returns `Ok`. A second `destroy` is `Ok`. Another context's current binding is left alone.
 
 ## Threading
 
@@ -1158,7 +1167,7 @@ Core tests build a `RenderScene` in memory and compare the command stream and `c
 
 ECS tests build an ECSFramework `World`, run Late, and compare `command_hash` to a scene filled by hand from the same sprites. Required cases include an empty world, an empty query, one entity, many entities, a stale entity id reused with a new generation, and a `DependsOn<>` cycle (`ecs::EStatus::CycleDetected`, with `last_error()` the path). The 1-vs-N test is repeated on extraction when extraction itself is parallel. v1 extraction sorts on the caller, so the mandatory thread test is the Core build test. A world-level test still compares `state_hash()` at `thread_count` 1 and N.
 
-Backend tests create an offscreen GL 4.1 core context and read pixels with `glReadPixels`. Window tests are earlier: they open a hidden window, `poll`, and `destroy`. They run when a display is available. On Linux that is `DISPLAY` or Xvfb. When `DISPLAY` is unset they skip, and a create with no display returns `BackendFailure` rather than aborting. They do not create a GL context.
+Backend tests create an offscreen GL 4.1 core context and read pixels with `glReadPixels`. Window tests open a hidden window, `poll`, and `destroy`. They run when a display is available. On Linux that is `DISPLAY` or Xvfb. When `DISPLAY` is unset they skip, and a window create with no display returns `BackendFailure` rather than aborting. Window tests do not create a GL context. The context test creates a 64 by 64 offscreen context, calls `make_current`, and reads `glGetString(GL_VERSION)` and `GL_RENDERER`. It does not read pixels. A context create with no display returns `BackendFailure`. When the display is unset, or a 4.1 core context cannot be created, that success test skips. `LIBGL_ALWAYS_SOFTWARE=1` asks Mesa for llvmpipe. The test then requires `llvmpipe` in `GL_RENDERER`.
 
 Linux, verified on the development VM (Mesa 25.2.8, llvmpipe LLVM 20.1.2):
 

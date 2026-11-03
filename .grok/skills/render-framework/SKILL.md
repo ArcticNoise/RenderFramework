@@ -7,7 +7,7 @@ description: Public API of the rf render framework. Read this before including h
 
 C++20 static libraries. Namespace root `rf`. Public headers are only under `include/rf/`. The umbrella is `include/rf/rf.hpp`.
 
-This document matches the `rf` headers. Lights and the GL device are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, ECS extraction, and the platform window below are. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
+This document matches the `rf` headers. Lights and the GL device are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, ECS extraction, and the platform window and offscreen GL context below are. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
 
 ## Libraries
 
@@ -800,21 +800,30 @@ public:
 private:
     struct Native;
     Native* native_ = nullptr;
+
+    EStatus open_native(const GlContextDesc& desc);
+    void close_native();
+    EStatus bind_native();
 };
 ```
 
-The header includes `EStatus.hpp` and forward-declares `Window` and `GlContextDesc`. Copy is deleted. Move transfers the context. A moved-from context is empty. The destructor calls `destroy` and does not throw.
+The header includes `EStatus.hpp` and forward-declares `Window` and `GlContextDesc`. `EStatus` is `rf::core::EStatus`. Copy is deleted. Move transfers the context. A moved-from context is empty. The destructor calls `destroy` and does not throw. `open_native`, `close_native`, and `bind_native` are private.
 
-Opening a 4.1 context is not done here. `create` checks, in order, and does not open a display.
+`create` checks, in order. The first failure leaves the context closed, except an already-open context, which stays open.
 
 1. This context is already open is `InvalidArgument`.
-2. `major != 4` or `minor < 1` is `Unsupported`. A request of 4.1, or of 4 with a higher minor, passes.
-3. `core_profile == false` is `Unsupported`. `debug` is not a check.
+2. `major != 4` or `minor < 1` is `Unsupported`. A request of 4.1, or of 4 with a higher minor, passes. The display is not opened.
+3. `core_profile == false` is `Unsupported`. `debug` is not a check. The display is not opened.
 4. `offscreen == false` and `window == nullptr` is `InvalidArgument`. The pointer is not dereferenced.
 5. `offscreen == true` and (`offscreen_width == 0`, `offscreen_height == 0`, or either extent `> 65535`) is `InvalidArgument`. The window pointer is not read.
-6. Otherwise `create` returns `Unsupported` and leaves the context closed.
+6. `offscreen == false` is `Unsupported`. The pointer is not dereferenced. v1 does not create a window drawable and does not adopt a foreign `HWND` or X window. `Window::swap` stays `Unsupported`.
+7. Otherwise an offscreen context is opened. The window pointer is not read.
 
-`make_current` returns `Unsupported`. `destroy` on a context that is not open is `Ok`. A second `destroy` is `Ok`. When context creation exists, `offscreen == true` ignores the window pointer: Linux uses a GLX pbuffer and Windows uses a hidden window. v1 does not accept a foreign `HWND` or X window.
+`offscreen == true` ignores the window pointer. Linux opens its own display and creates a GLX pbuffer (`GLX_PBUFFER_BIT`, no mapped window) with `glXCreateContextAttribsARB`. `XOpenDisplay` is retried when the server resets after its last client disconnects. Windows creates a hidden window and a WGL context with `wglCreateContextAttribsARB`. `debug == true` requests a debug context. The display or device cannot be opened, the context cannot be created, the size exceeds the driver limit, the context is not core, or the reported version is below the request: `BackendFailure`. Nothing is left open. An allocation failure is `OutOfMemory`. A higher reported 4.x core version is success. A successful `create` does not leave the new context current.
+
+`make_current` on a context that is not open is `Unsupported`. On an open context it binds that context and returns `Ok`. A second call is `Ok`. A failed bind is `BackendFailure` and leaves the context open. `destroy` on a context that is not open is `Ok`. `destroy` of an open context unbinds it when it is current and returns `Ok`. A second `destroy` is `Ok`.
+
+Tests that create a context need a display. On Linux that is `DISPLAY`, including Xvfb. When `DISPLAY` is unset those tests skip, and `create` returns `BackendFailure`. When a 4.1 core context cannot be created, the success test skips. `LIBGL_ALWAYS_SOFTWARE=1` selects llvmpipe, and the test then requires that name in `GL_RENDERER`.
 
 ## Version
 

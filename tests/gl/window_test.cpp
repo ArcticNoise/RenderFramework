@@ -439,18 +439,15 @@ TEST(GlContext, checks_run_without_a_display)
     desc = context_desc(4, 1, true, true);
     desc.offscreen_width = 65536;
     EXPECT_EQ(context.create(nullptr, desc), rf::core::EStatus::InvalidArgument);
-
     desc = context_desc(4, 1, true, true);
-    EXPECT_EQ(context.create(nullptr, desc), rf::core::EStatus::Unsupported);
-    desc = context_desc(4, 5, true, true);
-    desc.debug = true;
-    EXPECT_EQ(context.create(nullptr, desc), rf::core::EStatus::Unsupported);
-    EXPECT_EQ(context.make_current(), rf::core::EStatus::Unsupported);
-    EXPECT_EQ(context.destroy(), rf::core::EStatus::Ok);
+    desc.offscreen_height = 65536;
+    EXPECT_EQ(context.create(nullptr, desc), rf::core::EStatus::InvalidArgument);
 
     rf::platform::Window window;
-    desc = context_desc(4, 1, true, true);
+    desc = context_desc(4, 1, true, false);
     EXPECT_EQ(context.create(&window, desc), rf::core::EStatus::Unsupported);
+    EXPECT_EQ(context.make_current(), rf::core::EStatus::Unsupported);
+    EXPECT_EQ(context.destroy(), rf::core::EStatus::Ok);
 
     rf::platform::GlContext moved(std::move(context));
     EXPECT_EQ(context.destroy(), rf::core::EStatus::Ok);

@@ -54,7 +54,7 @@ Check: epoch 0 and epoch 1 select different slots when `frames_in_flight` is 2. 
 
 ## 9. ECS components and extraction
 
-Add `SpriteRenderer`, singleton `SceneBinding`, `ExtractSprites`, and `extract`. Register with `register_component`, `register_system`, `build`, then `update(dt)`. The system is `EPhase::Late`, with `Reads<SpriteRenderer>` and empty `DependsOn<>`.
+Add `SpriteRenderer`, singleton `SceneBinding`, `ExtractSprites`, and `extract`. Register with `register_component`, `register_system`, `build`, then `update(dt)`. The system is `EPhase::Late`, with `Reads<SpriteRenderer, SceneBinding>` (a `singleton<T>()` read must be declared), empty `Writes<>`, and empty `DependsOn<>`.
 
 Check: an empty world yields an empty scene and the empty-scene hash from task 6. One entity and many entities match a scene built by hand, including `command_hash`. A missing singleton leaves the scene empty. `extract(world, scene)` still fills the scene it is given. A destroyed entity does not appear. An index reused with a new generation contributes the new generation. A `DependsOn<>` cycle returns `ecs::EStatus::CycleDetected` and `last_error()` is the path. `state_hash()` matches across thread counts for the same world. `command_hash` is not that value. Components `static_assert` trivial copy and trivial destruction.
 

@@ -7,7 +7,7 @@ description: Public API of the rf render framework. Read this before including h
 
 C++20 static libraries. Namespace root `rf`. Public headers are only under `include/rf/`. The umbrella is `include/rf/rf.hpp`.
 
-This document matches the headers. Scene types, the backend, and ECS extraction are specified in `docs/design.md` and are not in the headers yet.
+This document matches the `rf` headers. Scene types, the backend, and ECS extraction are specified in `docs/design.md` and are not in the `rf` headers yet. The ECS calls in that section match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
 
 ## Libraries
 

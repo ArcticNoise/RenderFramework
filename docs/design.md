@@ -22,7 +22,7 @@ Rendering.Backend.OpenGL  -->  Rendering.Core
 
 Core does not include `src/gl` or `<ecs/...>`. The ECS module does not include OpenGL. The backend does not include `<ecs/...>`.
 
-ECSFramework is a git submodule at `third_party/ECSFramework`, pin `a739570b36535030a8b6eadec13f26767a5c1464`. CMake consumes it with `add_subdirectory(third_party/ECSFramework)` and links the alias `ECSFramework::ECSFramework`. That project's default artifact is a static library (`ECS_BUILD_SHARED` off). When the checkout is absent, `Rendering.ECS` still configures and links only `Rendering.Core`.
+ECSFramework is a git submodule at `third_party/ECSFramework`, pin `a739570b36535030a8b6eadec13f26767a5c1464`. CMake always consumes it with `add_subdirectory(third_party/ECSFramework)` and links `Rendering.ECS` to the alias `ECSFramework::ECSFramework`. That project's default artifact is a static library (`ECS_BUILD_SHARED` off). Configure fails when the checkout is absent.
 
 ## Determinism contract
 
@@ -49,7 +49,7 @@ Core does not reduce floating-point values across threads. Workers write disjoin
 
 `command_hash` is that calling-thread hash of the command stream. The test `CommandBuild.one_thread_matches_n_threads` (see `PLAN.md`) builds one scene at 1 thread and at N threads and compares both the hash and the command bytes. A debug counter `BuildStats::ranges_used` must equal `min(thread_count, sprite_count)` when `sprite_count > 0`, so an implementation that ignores `thread_count` fails.
 
-`ecs::World::state_hash()` is a different oracle. Its contract is: the same public API call sequence, the same registered names, the same `ecs::WorldConfig` except `thread_count`, and the same `dt` sequence produce a bit-identical simulation, and `state_hash()` compares 1 thread vs N. It is not a general byte hasher, and it does not hash the command stream. `command_hash` does not call it. A world-level test still compares `state_hash()` when the thing that changed is the world. A command-stream test compares `command_hash`. Equal means equal. Not "approximately equal".
+`ecs::World::state_hash()` returns `std::uint64_t` and is a different oracle. Its contract is: the same public API call sequence, the same registered names, the same `ecs::WorldConfig` except `thread_count`, and the same `dt` sequence produce a bit-identical simulation, and `state_hash()` compares 1 thread vs N. The value covers each live entity (`index`, `generation`, component ids, component bytes) and each present singleton (id and bytes). Index `0` is the null hole and is not included. It is not a general byte hasher, and it does not hash the command stream. `command_hash` does not call it. A world-level test still compares `state_hash()` when the thing that changed is the world. A command-stream test compares `command_hash`. Equal means equal. Not "approximately equal".
 
 GPU pixels are not part of the contract. Golden images use a tolerance and, on Linux, llvmpipe. Two GPUs may disagree by a few ulps. Two command hashes may not.
 
@@ -68,7 +68,7 @@ The hash is FNV-1a 64. Offset basis `14695981039346656037`. Prime `1099511628211
 
 The libraries are compiled without `-ffast-math` and without `/fp:fast`. MSVC builds set `/fp:precise`. Orthographic matrix math is a straight-line function on the calling thread, not a parallel reduction, so the compiler is not invited to reassociate a sum.
 
-`std::thread::hardware_concurrency` is not consulted. The caller passes the thread count. Thread count `0` is `EStatus::InvalidArgument`.
+`build_commands` does not consult `std::thread::hardware_concurrency`. The caller passes `BuildDesc::thread_count`. Thread count `0` is `rf::core::EStatus::InvalidArgument`. ECS `WorldConfig::thread_count` is a different field: `0` means hardware concurrency, with a minimum of 1, and that field is the one `state_hash()` ignores.
 
 ## Error status
 
@@ -87,9 +87,9 @@ enum class EStatus : std::uint8_t
 };
 ```
 
-Functions that can fail return `EStatus`. They do not throw. On failure, output parameters are left unchanged.
+Functions that can fail return `rf::core::EStatus`. They do not throw. On failure, output parameters are left unchanged.
 
-ECSFramework's own `EStatus::CycleDetected` stays on that side of the boundary. `register_extract_system` returns it unchanged when a dependency cycle is reported. It does not invent a second cycle enum.
+`ecs::EStatus` (`include/ecs/EStatus.hpp`) is a different enumeration: `Ok`, `InvalidEntity`, `InvalidComponent`, `InvalidSystem`, `AlreadyExists`, `NotFound`, `CapacityExceeded`, `CycleDetected`, `AccessConflict`, `DuplicateRegistration`, `NotSingleton`, `IsSingleton`, `WorldNotBuilt`, `Internal`. A stale `ecs::Entity` is `InvalidEntity`, not `StaleHandle`. A full entity pool is `CapacityExceeded`, not `OutOfCapacity`. `World::build()` and `World::update()` return `ecs::EStatus`. A `DependsOn` cycle is `CycleDetected`, and `last_error()` is the path. `rf::core::EStatus` does not grow a cycle enumerator, and this framework does not translate the ECS status into one.
 
 ## Handles
 
@@ -162,7 +162,7 @@ struct SpriteInstance
 };
 ```
 
-The pivot is the center. `width` and `height` are the size in world units before scale. `rotation` is radians, counterclockwise, y-up. `uv_rect` is `u0, v0, u1, v1`. `color` is a linear RGBA multiplier. `entity_index` and `entity_generation` are the tie-break. They are `0` when the sprite did not come from an entity. Core does not know what an entity is beyond those two integers.
+The pivot is the center. `width` and `height` are the size in world units before scale. `rotation` is radians, counterclockwise, y-up. `uv_rect` is `u0, v0, u1, v1`. `color` is a linear RGBA multiplier. `entity_index` and `entity_generation` are the tie-break. Both are `0` when the sprite did not come from an entity. That pair is `ecs::kNullEntity`. A live entity can also have generation `0` on its first life, and its index is never `0`, so generation `0` alone is not an empty entity. Core does not know what an entity is beyond those two integers.
 
 ### Light
 
@@ -609,7 +609,11 @@ world.set_singleton(rf::ecs::SceneBinding{&scene});
 const ecs::EStatus stepped = world.update(dt);
 ```
 
-`register_component<T>()` `static_assert`s trivial copy and trivial destruction. `register_system<T>()` requires a default-constructible `T` with `void update(ecs::SystemContext&)`. `build()` assigns dense ids by lexicographic registration name. `update` returns `ecs::EStatus`. `world.last_status()` is that status. `world.last_error()` is the text. A `DependsOn<>` cycle is `ecs::EStatus::CycleDetected` and `last_error()` is the path `"A -> B -> C -> A"`. `world.component_id<T>()` and `world.system_id<T>()` return `ecs::Result<ecs::ComponentTypeId>` and `ecs::Result<ecs::SystemId>`. `world.state_hash()` is the ECS oracle described above. `world.alive(entity)` is false after `destroy`. A recycled index uses a new generation. The query visits live entities only.
+`register_component<T>()` `static_assert`s trivial copy and trivial destruction. `ComponentTraits<T>::name()` must be a real name. The default `"UNREGISTERED"` makes `register_component` return `InvalidComponent`, so `ECS_COMPONENT` (or `ECS_COMPONENT_SINGLETON`) is required even when the test calls `register_component` itself. `register_system<T>()` requires a default-constructible `T` with `void update(ecs::SystemContext&)`. `ECS_SYSTEM` supplies `ecs_name` and `phase`. Without `T::phase`, the phase is `EPhase::Update`. `build()` assigns dense `ComponentTypeId` and `SystemId` values by sorting registration names lexicographically. The first `update(dt)` calls `build()` when the world is not baked yet, and a later `update` does not rebuild. `register_component` / `register_system` after the first successful `build()` return `WorldNotBuilt`. The enumerator comment also mentions `update()` before bake; `update()` itself bakes when needed and does not return `WorldNotBuilt` for that case.
+
+`update` returns `ecs::EStatus`. `last_status()` is not a copy of every return. It is the status for calls that do not return `EStatus` (`query` / `each` / a deferred flush), and the access or drain status `update()` publishes from a system slot. A successful frame sets it to `Ok`. `build()` records a cycle in `last_error()` and returns `CycleDetected` without assigning `last_status()`. An automatic `build()` inside `update()` does the same. `last_error()` is `""`, a cycle path, or a conflict message. A `DependsOn<>` cycle is `ecs::EStatus::CycleDetected` and `last_error()` is `"A -> B -> C -> A"`, starting at the lexicographically smallest name on the cycle.
+
+`component_id<T>()` and `system_id<T>()` return `ecs::Result<ecs::ComponentTypeId>` and `ecs::Result<ecs::SystemId>`. `Result` is `ok(T)` / `err(EStatus, const char* message = "")`, with `has_value()`, `value()` (only when `has_value()`), `status()`, and `message()`. Before `build()`, `component_id` is `NotFound`. `state_hash()` is the ECS oracle described above. `alive(entity)` is false after `destroy`, and a second `destroy` of that pair returns `InvalidEntity`. `create()` never issues index `0`. The first generation of an index is `0`. Destroy increments the generation, and the next `create()` that reuses the index returns that new generation. The query visits live entities only. `set_singleton` before `build()` returns `InvalidComponent`, because the id does not exist yet. A second `build()` keeps singleton bytes.
 
 `include/rf/ecs/sprite_renderer.hpp`
 
@@ -627,7 +631,7 @@ struct SpriteRenderer
 };
 ```
 
-`ECS_COMPONENT(SpriteRenderer)` in the caller's registration headers. Tests in this repo may call `register_component` directly.
+`ECS_COMPONENT(SpriteRenderer)` in the caller's registration headers. Tests in this repo may call `register_component` directly after that specialization.
 
 `include/rf/ecs/scene_binding.hpp`
 
@@ -640,7 +644,9 @@ struct SceneBinding
 
 `ECS_COMPONENT_SINGLETON(SceneBinding)`.
 
-`SystemContext` does not carry a caller pointer. A system is default-constructible and its only argument is `ecs::SystemContext&` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`). `RenderScene` is caller-owned storage, not an ECS component, so the Late system cannot see it unless the world holds a pointer. `SceneBinding` is that pointer, stored with `set_singleton` / `singleton`, not on an entity. A singleton used as a query term matches nothing and reports `ecs::EStatus::IsSingleton`, so `each` does not take `SceneBinding`. The system reads `ctx.world().singleton<SceneBinding>()`. The pointer is not a sort key and is not part of `command_hash`. A missing singleton means the system writes nothing and returns. `set_singleton` replaces the previous value, so there is not a second binding to reject.
+`SystemContext` does not carry a caller pointer. A system is default-constructible and its only argument is `ecs::SystemContext&`. The context methods are `world()`, `dt()`, `frame()`, `each`, `create`, `destroy`, `add`, and `remove`. `RenderScene` is caller-owned storage, not an ECS component, so the Late system cannot see it unless the world holds a pointer. `SceneBinding` is that pointer, stored with `set_singleton` / `singleton` / `singleton_mut`, not on an entity. `singleton<T>()` and `singleton_mut<T>()` return `const T*` and `T*`. Both are null when the singleton is absent. `add<T>(entity)` on a singleton type returns `IsSingleton`. `set_singleton` on a type that is not a singleton returns `NotSingleton`. A second `set_singleton` replaces the previous bytes, so there is not a second binding to reject.
+
+A singleton used as a query term matches nothing (`count() == 0`, `each` does not run). Outside a system, `last_status()` is `IsSingleton` and `last_error()` is `"IsSingleton"`. Inside a system, `update()` returns `IsSingleton` and `last_error()` is `"<SystemName> IsSingleton"`. `each` therefore does not take `SceneBinding`. The system reads `ctx.world().singleton<SceneBinding>()`. That call is a declared read: `SceneBinding` must be in `Reads` or `Writes`, or the pointer is null and `update()` returns `AccessConflict` with `last_error()` `"<SystemName> read SceneBinding"`. `singleton_mut` requires `Writes`. The pointer is not a sort key and is not part of `command_hash`. A declared read of a missing singleton is a null pointer and is not `IsSingleton`. The system writes nothing and returns.
 
 `include/rf/ecs/extract_sprites.hpp`
 
@@ -649,7 +655,7 @@ struct ExtractSprites
 {
     ECS_SYSTEM(ExtractSprites, ecs::EPhase::Late);
 
-    using Reads = ecs::Reads<SpriteRenderer>;
+    using Reads = ecs::Reads<SpriteRenderer, SceneBinding>;
     using Writes = ecs::Writes<>;
     using Excludes = ecs::Excludes<>;
     using DependsOn = ecs::DependsOn<>;
@@ -660,13 +666,30 @@ struct ExtractSprites
 
 `EPhase::Late` is the presentation phase. `DependsOn<>` stays empty until a transform system type exists. Gameplay writes run in `EPhase::Update`, which happens-before Late. `update` ignores `ctx.dt()`.
 
-`ctx.each` is the query. The shape is the system's `Reads`: a const component is a read, a mutable component is a write, and `Excludes<T>` drops matches. Inside Late that is:
+`ctx.each` is the query. The callable's parameters are the shape: the first parameter is `ecs::Entity`, a `const T` is a read, a mutable `T` is a write, and a query term `ecs::Exclude<T>` drops matches. The system's `using Excludes = ecs::Excludes<T>` is applied to `ctx.each` and to `ctx.world().query` on that world. `Reads` / `Writes` are the declared access, checked at runtime, not the `each` signature. Inside Late that is:
 
 ```cpp
 ctx.each([&](ecs::Entity entity, const SpriteRenderer& sprite) { });
 ```
 
-`each` may run in world iteration order. Extraction copies into the caller storage and then orders by entity identity on the calling thread, so a chunk-order change cannot change the scene. `ecs::Entity` is the public identity (`Entity.hpp`). This upload did not include that header. The ECS contract bumps generation on destroy, and `World::create` / `alive` / `destroy` are the lifecycle. The render-side tie-break stays two `uint32_t` fields, index then generation, filled from the public `ecs::Entity` value. Confirm the member names when the checkout is present. Do not sort by the entity object's address.
+Iteration order is deterministic: entity index ascending within an archetype, archetypes by archetype id. Extraction still copies into the caller storage and then orders by entity identity on the calling thread, so a later change to chunk order cannot change the scene.
+
+`ecs::Entity` (`include/ecs/Entity.hpp`) is the public identity:
+
+```cpp
+struct Entity
+{
+    EntityIndex index = 0; // std::uint32_t. 0 is null and is never issued.
+    EntityGeneration generation = 0; // std::uint32_t. The first life of an index is 0.
+    constexpr bool is_null() const; // index == 0
+    constexpr bool operator==(const Entity&) const noexcept = default;
+    constexpr bool operator<(const Entity& other) const noexcept; // index, then generation
+};
+
+inline constexpr Entity kNullEntity{};
+```
+
+`World::create` / `alive` / `destroy` are the lifecycle. Destroy increments `generation`. The render-side tie-break copies `entity.index` then `entity.generation`. `operator<` is that same order. Do not sort by the entity object's address.
 
 `include/rf/ecs/extract.hpp`
 
@@ -677,7 +700,7 @@ rf::core::EStatus extract(ecs::World& world, rf::core::RenderScene& scene);
 `ExtractSprites::update` calls `extract` with the `RenderScene` from the singleton. A caller may also call `extract` after `world.update` returns. `extract`:
 
 - queries every live `SpriteRenderer` (`world.query<const SpriteRenderer>()` outside a system, or the `each` above inside one)
-- copies `ecs::Entity` into the sprite tie-break
+- copies `entity.index` and `entity.generation` into the sprite tie-break
 - writes `SpriteInstance` values into `scene.sprites`
 - orders that write by `(entity_index, entity_generation)` on the calling thread
 - returns `OutOfCapacity` when the scene cannot hold every sprite
@@ -717,7 +740,7 @@ GoogleTest is pinned by URL and hash in the root `CMakeLists.txt` (v1.15.2). It 
 
 Core tests build a `RenderScene` in memory and compare the command stream and `command_hash`. They do not open a window. Required cases include 0 sprites, 1 sprite, many sprites, a full capacity, a stale material handle, an empty scene, non-finite floats, `-0` versus `+0`, and `CommandBuild.one_thread_matches_n_threads`.
 
-ECS tests build an ECSFramework `World`, run Late, and compare `command_hash` to a scene filled by hand from the same sprites. Required cases include an empty world, an empty query, one entity, many entities, a stale entity id reused with a new generation, and a `DependsOn<>` cycle (`EStatus::CycleDetected` plus the path). The 1-vs-N test is repeated on extraction when extraction itself is parallel. v1 extraction sorts on the caller, so the mandatory thread test is the Core build test.
+ECS tests build an ECSFramework `World`, run Late, and compare `command_hash` to a scene filled by hand from the same sprites. Required cases include an empty world, an empty query, one entity, many entities, a stale entity id reused with a new generation, and a `DependsOn<>` cycle (`ecs::EStatus::CycleDetected`, with `last_error()` the path). The 1-vs-N test is repeated on extraction when extraction itself is parallel. v1 extraction sorts on the caller, so the mandatory thread test is the Core build test. A world-level test still compares `state_hash()` at `thread_count` 1 and N.
 
 Backend tests create an offscreen GL 4.1 core context and read pixels with `glReadPixels`.
 
@@ -752,18 +775,18 @@ Proposed caps, used by those budgets: 256 lights, 16 lights per tile, 4 directio
 - Forward lighting with CPU tile culling. Not a deferred G-buffer.
 - Generated GL loader sources are committed. The generator does not run at build time.
 - Linux offscreen tests use a GLX pbuffer and llvmpipe, with Xvfb when there is no display.
-- Handles are index plus generation. Generation 0 is empty.
+- Handles are index plus generation. Generation 0 is empty for a GPU or material handle.
+- `ecs::Entity` tie-break fields are `index` then `generation`. `is_null()` is `index == 0`. Index 0 is never issued. The first generation of an index is 0. `kNullEntity` is `{0, 0}`.
 - The caller owns `RenderScene` and `CommandStream` storage.
 - Pivot is the sprite center. World and window are y-up.
 - `command_hash` is FNV-1a 64 over the canonical stream, on the calling thread. It does not call `World::state_hash()`.
-- ECSFramework pin `a739570b36535030a8b6eadec13f26767a5c1464`, target `ECSFramework::ECSFramework`, via `add_subdirectory`.
-- `SceneBinding` stays, as a singleton. `SystemContext` has no caller pointer.
+- ECSFramework pin `a739570b36535030a8b6eadec13f26767a5c1464`, target `ECSFramework::ECSFramework`, via `add_subdirectory`. `Rendering.ECS` always links that alias.
+- `SceneBinding` stays, as a singleton, and is listed in `ExtractSprites`'s `Reads`. `singleton<T>()` returns `const T*`. `SystemContext` has no caller pointer.
 
 ## Open questions
 
-1. Confirm the `ecs::Entity` members used for the tie-break. `Entity.hpp` was not in the uploaded headers. The working assumption is index, then generation.
-2. Confirm y-up world and a center pivot. The alternative is y-down pixel space and a top-left pivot.
-3. Confirm that a missing normal map is `InvalidArgument`, rather than an implicit flat normal `(0, 0, 1)`.
-4. Spot lights are in the `ELightType` set. Confirm they stay in v1.
-5. Confirm the per-tile overflow policy: keep the 16 highest intensities, tie-break by lower `tie`, count the drops. The alternative is to fail the build with `OutOfCapacity`.
-6. Confirm v1 creates its own windows and does not adopt a foreign `HWND` or X window.
+1. Confirm y-up world and a center pivot. The alternative is y-down pixel space and a top-left pivot.
+2. Confirm that a missing normal map is `InvalidArgument`, rather than an implicit flat normal `(0, 0, 1)`.
+3. Spot lights are in the `ELightType` set. Confirm they stay in v1.
+4. Confirm the per-tile overflow policy: keep the 16 highest intensities, tie-break by lower `tie`, count the drops. The alternative is to fail the build with `OutOfCapacity`.
+5. Confirm v1 creates its own windows and does not adopt a foreign `HWND` or X window.

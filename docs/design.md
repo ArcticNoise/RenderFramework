@@ -1,0 +1,731 @@
+# Design
+
+Architecture for review. Types and signatures only. Nothing in this file is implemented yet except the skeleton described in the skill.
+
+The framework draws 2D sprites that carry an albedo texture and a normal map, lit in real time. It is C++20. The graphics API is OpenGL 4.1 core. The backend seam is narrow so a Vulkan backend can be added later without changing Core.
+
+## Modules
+
+```
+Rendering.ECS  -->  Rendering.Core
+Rendering.ECS  -->  ECSFramework (third_party/ECSFramework)
+Rendering.Backend.OpenGL  -->  Rendering.Core
+```
+
+| Target | Namespace | Responsibility |
+| --- | --- | --- |
+| `Rendering.Core` | `rf`, `rf::core` | `RenderScene`, cameras, materials, lights, GPU resource handles, sort keys, batching, the command stream, frame lifetime, `command_hash`. No OpenGL types. No ECS types. |
+| `Rendering.ECS` | `rf::ecs` | Components, the Late-phase system, and extraction from an ECSFramework `World` into a `RenderScene`. |
+| `Rendering.Backend.OpenGL` | `rf::gl`, `rf::platform` | The OpenGL device that consumes a `CommandStream`, the GL function loader, and the platform layer (window, events, input, GL context). |
+
+`rf::platform` is not its own CMake target. It is compiled into `Rendering.Backend.OpenGL`. It moves to a separate target only when a second backend needs the same window code. Public headers under `include/rf/platform/` do not include Win32, X11, or OpenGL headers.
+
+Core does not include `src/gl` or `<ecs/...>`. The ECS module does not include OpenGL. The backend does not include `<ecs/...>`.
+
+## Determinism contract
+
+This is a hard requirement, not a quality goal.
+
+Given the same `RenderScene` bytes (and, on the ECS path, the same ECSFramework `World` contents), `build_commands` produces:
+
+- the same command list, in the same order
+- the same sort keys
+- the same batches
+- the same `command_hash`
+
+That result does not depend on:
+
+- `BuildDesc::thread_count`
+- allocation addresses or allocator identity
+- iteration order of `std::unordered_map` or `std::unordered_set` (those containers are not used to produce output)
+- pointer values used as order
+- the clock, `std::chrono`, frame time, or how long a worker ran
+
+Sorts go through `std::stable_sort`. The key already contains a total tie-break, so the order is unique even if a future edit swaps in an unstable sort. Stable sort stays so a missing tie-break cannot become a heisenbug.
+
+Core does not reduce floating-point values across threads. Workers write disjoint, pre-sized slots. The calling thread sorts, batches, and hashes after every worker has joined. Join order is ascending worker index, which is also ascending input range.
+
+`command_hash` is that calling-thread hash. It is the render state hash. Tests treat it the way ECSFramework treats `state_hash`: equal hashes mean equal streams. The test `CommandBuild.one_thread_matches_n_threads` (see `PLAN.md`) builds one scene at 1 thread and at N threads and compares both the hash and the command bytes. A debug counter `BuildStats::ranges_used` must equal `min(thread_count, sprite_count)` when `sprite_count > 0`, so an implementation that ignores `thread_count` fails.
+
+GPU pixels are not part of the contract. Golden images use a tolerance and, on Linux, llvmpipe. Two GPUs may disagree by a few ulps. Two command hashes may not.
+
+Floats that enter the hash are canonicalized on the calling thread:
+
+- non-finite values (`NaN`, infinities) make `build_commands` return `EStatus::InvalidArgument` and leave the stream unchanged
+- `-0` is stored as `+0` before hashing, so the sign bit does not fork the hash
+- every other value is the IEEE-754 bits, little-endian
+
+The hash is FNV-1a 64. Offset basis `14695981039346656037`. Prime `1099511628211`. The byte layout is fixed:
+
+1. `u32` sprite count, `u32` batch count, `u32` clipped light count, `u32` ranges used
+2. `u32` command count
+3. For each command, in order: `u8` `ECommandType`, then the payload fields listed under that command, each integer little-endian, each float canonical
+4. `u32` instance count, then each `GpuSpriteInstance` in batch order, field by field, in the order the struct declares them
+
+The libraries are compiled without `-ffast-math` and without `/fp:fast`. MSVC builds set `/fp:precise`. Orthographic matrix math is a straight-line function on the calling thread, not a parallel reduction, so the compiler is not invited to reassociate a sum.
+
+`std::thread::hardware_concurrency` is not consulted. The caller passes the thread count. Thread count `0` is `EStatus::InvalidArgument`.
+
+## Error status
+
+`include/rf/core/status.hpp`
+
+```cpp
+enum class EStatus : std::uint8_t
+{
+    Ok = 0,
+    InvalidArgument,
+    OutOfMemory,
+    OutOfCapacity,
+    StaleHandle,
+    Unsupported,
+    BackendFailure,
+};
+```
+
+Functions that can fail return `EStatus`. They do not throw. On failure, output parameters are left unchanged.
+
+ECSFramework's own `EStatus::CycleDetected` stays on that side of the boundary. `register_extract_system` returns it unchanged when a dependency cycle is reported. It does not invent a second cycle enum.
+
+## Handles
+
+`include/rf/core/texture_handle.hpp`, and the same shape for buffers, materials, and pipelines (`buffer_handle.hpp`, `material_handle.hpp`, `pipeline_handle.hpp`).
+
+```cpp
+struct TextureHandle
+{
+    std::uint32_t index;
+    std::uint32_t generation;
+
+    constexpr bool operator==(const TextureHandle& other) const;
+    constexpr bool operator<(const TextureHandle& other) const;
+};
+```
+
+`operator<` compares `index`, then `generation`. It does not look at addresses.
+
+Generation `0` is never issued and means the handle is empty. The first live generation is `1`. Destroy bumps the generation. A later use of the old pair returns `EStatus::StaleHandle`. Index `0` is a valid slot.
+
+`MaterialHandle` names a Core material, which is CPU data. `TextureHandle`, `BufferHandle`, and `PipelineHandle` name GPU objects owned by the device.
+
+## Materials, sprites, lights, camera
+
+### Material
+
+`include/rf/core/material_desc.hpp`
+
+```cpp
+enum class EBlendMode : std::uint8_t
+{
+    Opaque = 1,
+    Alpha,
+    Premultiplied,
+};
+
+struct MaterialDesc
+{
+    TextureHandle albedo;
+    TextureHandle normal;
+    EBlendMode blend;
+    float alpha_cutoff;
+};
+```
+
+`alpha_cutoff` is `0` when cutout is off. A material stores the desc plus its handle. Sprites reference the material. They do not copy the texture handles.
+
+A missing normal (`generation == 0`) is rejected with `EStatus::InvalidArgument` at material create time. The open-questions section records the alternative.
+
+### Sprite
+
+`include/rf/core/sprite_instance.hpp`
+
+```cpp
+struct SpriteInstance
+{
+    float x;
+    float y;
+    float rotation;
+    float scale_x;
+    float scale_y;
+    float width;
+    float height;
+    float uv_rect[4];
+    float color[4];
+    std::uint32_t layer;
+    MaterialHandle material;
+    std::uint32_t entity_index;
+    std::uint32_t entity_generation;
+};
+```
+
+The pivot is the center. `width` and `height` are the size in world units before scale. `rotation` is radians, counterclockwise, y-up. `uv_rect` is `u0, v0, u1, v1`. `color` is a linear RGBA multiplier. `entity_index` and `entity_generation` are the tie-break. They are `0` when the sprite did not come from an entity. Core does not know what an entity is beyond those two integers.
+
+### Light
+
+`include/rf/core/light.hpp`
+
+```cpp
+enum class ELightType : std::uint8_t
+{
+    Ambient = 1,
+    Directional,
+    Point,
+    Spot,
+};
+
+struct Light
+{
+    ELightType type;
+    float position_x;
+    float position_y;
+    float direction_x;
+    float direction_y;
+    float color_r;
+    float color_g;
+    float color_b;
+    float intensity;
+    float range;
+    float inner_angle;
+    float outer_angle;
+    std::uint32_t tie;
+};
+```
+
+Angles are radians. `direction_*` is not required to be unit length on input. `build_commands` normalizes it with a single-threaded, straight-line normalize and rejects a zero direction (`InvalidArgument`). `tie` is the stable id used when intensities compare equal.
+
+### Camera
+
+`include/rf/core/camera.hpp`
+
+```cpp
+struct Camera
+{
+    float center_x;
+    float center_y;
+    float half_extent_y;
+    float aspect;
+    std::uint32_t viewport_x;
+    std::uint32_t viewport_y;
+    std::uint32_t viewport_width;
+    std::uint32_t viewport_height;
+    float clear_r;
+    float clear_g;
+    float clear_b;
+    float clear_a;
+};
+
+struct CameraMatrices
+{
+    float clip[16];
+};
+```
+
+World and window are y-up. `aspect` is width divided by height. `half_extent_y` is half the visible world height. The orthographic matrix is column-major, 16 floats, computed by `camera_matrices(const Camera&)`. A zero `aspect`, a zero `half_extent_y`, or a zero viewport extent is `InvalidArgument`.
+
+## Scene and commands
+
+`include/rf/core/render_scene.hpp`
+
+```cpp
+struct RenderScene
+{
+    Camera camera;
+    SpriteInstance* sprites;
+    std::uint32_t sprite_count;
+    std::uint32_t sprite_capacity;
+    Light* lights;
+    std::uint32_t light_count;
+    std::uint32_t light_capacity;
+    MaterialDesc* materials;
+    std::uint32_t material_count;
+    std::uint32_t material_capacity;
+};
+```
+
+The caller owns the storage. Core does not allocate the scene. `build_commands` reads it and does not retain the pointers.
+
+`include/rf/core/command_stream.hpp`
+
+```cpp
+enum class ECommandType : std::uint8_t
+{
+    Clear = 1,
+    SetCamera,
+    DrawSprites,
+};
+
+struct SortKey
+{
+    std::uint64_t value;
+
+    constexpr bool operator==(const SortKey& other) const;
+    constexpr bool operator<(const SortKey& other) const;
+};
+
+struct DrawSpritesCommand
+{
+    SortKey sort_key;
+    PipelineHandle pipeline;
+    MaterialHandle material;
+    std::uint32_t first_instance;
+    std::uint32_t instance_count;
+};
+
+struct BuildStats
+{
+    std::uint32_t sprite_count;
+    std::uint32_t batch_count;
+    std::uint32_t clipped_lights;
+    std::uint32_t ranges_used;
+};
+
+struct GpuSpriteInstance
+{
+    float world_xx, world_xy, world_tx;
+    float world_yx, world_yy, world_ty;
+    float u0, v0, u1, v1;
+    float color_r, color_g, color_b, color_a;
+    float normal_scale;
+    float pad0, pad1, pad2;
+};
+
+struct CommandStream
+{
+    float clear_r, clear_g, clear_b, clear_a;
+    CameraMatrices camera;
+    DrawSpritesCommand* draws;
+    std::uint32_t draw_count;
+    std::uint32_t draw_capacity;
+    GpuSpriteInstance* instances;
+    std::uint32_t instance_count;
+    std::uint32_t instance_capacity;
+    BuildStats stats;
+
+    std::uint64_t command_hash() const;
+};
+
+struct BuildDesc
+{
+    std::uint32_t thread_count;
+};
+```
+
+`command_hash` reads the stream. It does not build one. `pad*` exists so the instance is a multiple of 16 bytes for vertex-attribute alignment. `normal_scale` multiplies the tangent-space xy of the sampled normal before renormalization. It is `1` unless a later task exposes it on the sprite.
+
+The command order is fixed, then sorted:
+
+1. `Clear` from `camera.clear_*`
+2. `SetCamera` from `camera_matrices`
+3. `DrawSprites` commands sorted by `SortKey::operator<`
+
+`Clear` and `SetCamera` are not in the draw array. They are the prefix fields above, and they are part of the hash.
+
+### Sort key
+
+One `uint64_t`, high bits first:
+
+| Bits | Width | Field |
+| --- | --- | --- |
+| 63..56 | 8 | pass: `Opaque = 0`, `Alpha = 1`, `Premultiplied = 1` |
+| 55..48 | 8 | `layer` |
+| 47..32 | 16 | pipeline index |
+| 31..16 | 16 | material index |
+| 15..0 | 16 | sequence |
+
+The sequence is assigned after sprites are ordered by `(layer, material index, entity_index, entity_generation)`, within a single batch group it is the group's first sequence. It is unique per draw because each draw consumes a distinct sequence. 16 bits covers 65535 draws. A scene that would need more returns `EStatus::OutOfCapacity`.
+
+Sprites themselves are ordered by a wider key before batching, so the draw sequence is a pure function of that order:
+
+| Word | Field |
+| --- | --- |
+| hi bits 63..56 | pass |
+| hi bits 55..48 | layer |
+| hi bits 47..32 | pipeline index |
+| hi bits 31..0 | material index |
+| lo bits 63..32 | `entity_index` |
+| lo bits 31..0 | `entity_generation` |
+
+Equal keys are not expected. `std::stable_sort` still runs on `(hi, lo)`.
+
+Opaque draws sort front-to-back only by this key (layer, then material). They do not sort by depth. Transparent draws use the same key. Painter's order is the layer, then entity id. A depth sort of transparent sprites is not in v1.
+
+### Batching
+
+After the sprite sort, a batch is a maximal run with the same pass, layer, pipeline, and material. One `DrawSprites` command per run. One instanced draw of a unit quad per command.
+
+The instance payload is `GpuSpriteInstance` in batch order. The 2x3 world matrix is built per sprite on its worker, into that sprite's slot:
+
+```
+xx = scale_x * width * cos(rotation)
+xy = -scale_y * height * sin(rotation)
+tx = x
+yx = scale_x * width * sin(rotation)
+yy = scale_y * height * cos(rotation)
+ty = y
+```
+
+`sin` and `cos` run per sprite inside the worker. They are not a cross-thread reduction. The same libm input must produce the same bits on a given platform. The hash contract is per platform and per compiler, not across MSVC and gcc. The 1-vs-N test runs inside one process.
+
+GPU upload stays inside GL 4.1 core, because persistent mapped buffers (`glBufferStorage`, `GL_MAP_PERSISTENT_BIT`) are OpenGL 4.4 and are not part of the macOS 4.1 profile. The backend keeps a ring of instance-buffer ranges, one per frame in flight, and fills the range for the current epoch with `glBufferSubData` or with `glMapBufferRange` using `GL_MAP_INVALIDATE_RANGE_BIT` and `GL_MAP_UNSYNCHRONIZED_BIT`. The range is not reused until the fence for that epoch signals (`glFenceSync`, core since 3.2). Instanced drawing is `glDrawElementsInstanced` (core since 3.1). No bindless textures, no SSBOs, no compute.
+
+### Frame lifetime
+
+`include/rf/core/frame_ring.hpp`
+
+```cpp
+struct FrameRingDesc
+{
+    std::uint32_t frames_in_flight;
+    std::uint32_t instance_capacity;
+};
+
+constexpr std::uint32_t k_frames_in_flight_default = 2;
+
+struct FrameSlot
+{
+    std::uint64_t epoch;
+    BufferHandle instance_buffer;
+    std::uint32_t instance_offset;
+    std::uint32_t instance_capacity;
+};
+```
+
+`frames_in_flight` is 2 unless the caller passes another value in `1..4`. Epoch `n` uses slot `n % frames_in_flight`. A GPU resource destroyed while a submitted epoch still references it stays alive until that epoch's fence signals. The deletion queue is ordered by epoch, not by pointer.
+
+`build_commands` itself does not talk to the GPU. It writes a `CommandStream` whose instance storage the caller reserved. Growth past `instance_capacity` or `draw_capacity` returns `EStatus::OutOfCapacity`. The steady-state check is that a second build into the same reserved storage does not grow those counts' capacities.
+
+## Backend interface
+
+Core defines the seam. The OpenGL target implements it. There is one class, not a plugin registry.
+
+`include/rf/core/device.hpp`
+
+```cpp
+struct TextureDesc
+{
+    std::uint32_t width;
+    std::uint32_t height;
+    ETextureFormat format;
+};
+
+enum class ETextureFormat : std::uint8_t
+{
+    Rgba8Unorm = 1,
+    Rgba8Srgb,
+    Rgba8Normal,
+};
+
+struct TextureUpload
+{
+    const std::uint8_t* pixels;
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t stride_bytes;
+};
+
+struct BufferDesc
+{
+    std::uint32_t size_bytes;
+    EBufferUse use;
+};
+
+enum class EBufferUse : std::uint8_t
+{
+    Vertex = 1,
+    Index,
+    Uniform,
+};
+
+struct PipelineDesc
+{
+    EBlendMode blend;
+};
+
+class Device
+{
+public:
+    virtual ~Device();
+
+    virtual EStatus create_texture(const TextureDesc& desc, TextureHandle& out) = 0;
+    virtual EStatus destroy_texture(TextureHandle handle) = 0;
+    virtual EStatus upload_texture(TextureHandle handle, const TextureUpload& upload) = 0;
+
+    virtual EStatus create_buffer(const BufferDesc& desc, BufferHandle& out) = 0;
+    virtual EStatus destroy_buffer(BufferHandle handle) = 0;
+    virtual EStatus write_buffer(
+        BufferHandle handle,
+        std::uint32_t offset,
+        const void* data,
+        std::uint32_t size) = 0;
+
+    virtual EStatus create_pipeline(const PipelineDesc& desc, PipelineHandle& out) = 0;
+    virtual EStatus destroy_pipeline(PipelineHandle handle) = 0;
+
+    virtual EStatus submit(const CommandStream& stream) = 0;
+};
+```
+
+The destructor is defined in a Core `.cpp`, so the vtable has a home and Core is not header-only. No `dynamic_cast`. No RTTI. Tests of Core do not subclass `Device`. They hash the stream. Backend tests use `GlDevice`.
+
+`ETextureFormat::Rgba8Srgb` is albedo. `Rgba8Normal` is a linear tangent-space normal. Sampling an sRGB albedo converts to linear in the shader. Lighting is linear. The default framebuffer is sRGB when the platform surface can be, and the shader writes linear color for the hardware conversion. If the surface cannot be sRGB, the shader applies the encode.
+
+`submit` consumes the stream in order: clear, set the camera uniforms, then one instanced draw per `DrawSprites` command. It returns `BackendFailure` on a GL error and does not throw.
+
+Builtin pipelines are the three blend modes. Shader source lives in the backend. Core only passes `EBlendMode`.
+
+## Platform
+
+`include/rf/platform/window_desc.hpp`, `event.hpp`, `gl_context_desc.hpp`.
+
+```cpp
+enum class EEventType : std::uint8_t
+{
+    Close = 1,
+    Resize,
+    KeyDown,
+    KeyUp,
+    MouseMove,
+    MouseDown,
+    MouseUp,
+    Text,
+};
+
+enum class EMouseButton : std::uint8_t
+{
+    Left = 1,
+    Right,
+    Middle,
+};
+
+enum class EKey : std::uint16_t
+{
+    Unknown = 0,
+    A = 1,
+    // The full set is the letters, digits, arrows, escape, and the mouse-modifier keys.
+};
+
+struct Event
+{
+    EEventType type;
+    EKey key;
+    EMouseButton button;
+    std::uint32_t text_codepoint;
+    std::int32_t mouse_x;
+    std::int32_t mouse_y;
+    std::uint32_t width;
+    std::uint32_t height;
+};
+
+struct WindowDesc
+{
+    const char* title;
+    std::uint32_t width;
+    std::uint32_t height;
+    bool visible;
+};
+
+struct GlContextDesc
+{
+    int major;
+    int minor;
+    bool core_profile;
+    bool debug;
+    bool offscreen;
+    std::uint32_t offscreen_width;
+    std::uint32_t offscreen_height;
+};
+```
+
+`major` and `minor` are 4 and 1. `core_profile` is true. A context that reports a higher 4.x core version is accepted. The loader exposes only 4.1 entry points, so the extra version cannot be used by accident.
+
+```cpp
+class Window
+{
+public:
+    Window();
+    ~Window();
+    Window(Window&& other);
+    Window& operator=(Window&& other);
+
+    EStatus create(const WindowDesc& desc);
+    EStatus destroy();
+    EStatus poll(Event* out, std::uint32_t capacity, std::uint32_t& count);
+    EStatus swap();
+};
+
+class GlContext
+{
+public:
+    GlContext();
+    ~GlContext();
+    GlContext(GlContext&& other);
+    GlContext& operator=(GlContext&& other);
+
+    EStatus create(Window* window, const GlContextDesc& desc);
+    EStatus make_current();
+    EStatus destroy();
+};
+```
+
+`Window::native` is a private incomplete type defined in the `.cpp`. The public header does not include `windows.h` or `X11/Xlib.h`. Win32/WGL and X11/GLX are the two implementations now. Cocoa is not implemented.
+
+`create` with `offscreen == true` ignores the window pointer. On Linux it creates a GLX pbuffer. On Windows it will create a hidden window, which is the reliable WGL path. v1 does not accept a foreign `HWND` or X window.
+
+Input is the event list. There is no callback and no listener registry. `poll` writes up to `capacity` events and sets `count`. Extra events stay queued. Order is the platform queue order, which is not part of `command_hash`.
+
+## Threading
+
+```cpp
+EStatus build_commands(const RenderScene& scene, const BuildDesc& desc, CommandStream& out);
+```
+
+`include/rf/core/build_commands.hpp`
+
+- `thread_count == 1` does not spawn a thread.
+- Otherwise the sprite range is split into `ranges_used` contiguous spans. Span `i` is a deterministic index interval. Worker `i` writes `GpuSpriteInstance` slots for its span and nothing else.
+- Light tile lists are built on the calling thread in v1. 64 lights against a 1080p grid of 128 px tiles is small next to 100k sprites. Moving that to workers later still writes one private list per tile and merges by tile index.
+- No atomics on the output. No job stealing that would change who writes which slot. A worker may run the same pure function the main thread would have run.
+- The hash runs after the joins, on the caller.
+
+Tile size is 128 pixels. `k_max_lights_per_tile` is 16. `k_max_directional_lights` is 4. `k_max_lights` is 256. `k_max_sprites` reserved by callers in tests is up to `1 << 20`, and the 16-bit draw sequence caps draws at 65535, not sprites.
+
+Directional lights go into a global list, because they cover every tile. More than 4 returns `OutOfCapacity`. Point and spot lights are tested against each tile in ascending `tie` order. A tile that overflows keeps the 16 highest intensities. Equal intensity keeps the lower `tie`. Dropped lights increment `BuildStats::clipped_lights` once per dropped light, not once per tile. Ambient is one color summed on the caller, not a tile entry. More than one ambient light returns `InvalidArgument`.
+
+## ECS extraction
+
+The public extraction entry point:
+
+`include/rf/ecs/sprite_renderer.hpp`
+
+```cpp
+struct SpriteRenderer
+{
+    float x, y;
+    float rotation;
+    float scale_x, scale_y;
+    float width, height;
+    float uv_rect[4];
+    float color[4];
+    std::uint32_t layer;
+    rf::core::MaterialHandle material;
+};
+```
+
+`static_assert` trivially copyable and trivially destructible at registration.
+
+`include/rf/ecs/scene_binding.hpp`
+
+```cpp
+struct SceneBinding
+{
+    rf::core::RenderScene* scene;
+};
+```
+
+One entity carries `SceneBinding`. The pointer is not hashed and is not used as a sort key.
+
+`include/rf/ecs/extract.hpp`
+
+```cpp
+EStatus register_extract_system(ecs::World& world);
+EStatus extract(ecs::World& world, rf::core::RenderScene& scene);
+```
+
+`register_extract_system` registers the extract system in phase Late. The system `update` calls `extract`. `DependsOn<>` lists the transform system once that system's type is known. Until then the dependency list is empty, and the caller runs gameplay writes in Update before Late.
+
+`extract`:
+
+- queries every live `SpriteRenderer`
+- reads the entity index and generation ECSFramework exposes (assumed to be two integers; the names are an open question)
+- writes `SpriteInstance` values into `scene.sprites`
+- orders that write by `(entity_index, entity_generation)` on the calling thread, so a change in chunk iteration order cannot change the scene
+- returns `OutOfCapacity` when the scene cannot hold every sprite
+- returns `InvalidArgument` when more than one `SceneBinding` exists
+- returns `Ok` and writes zero sprites when the query is empty
+- accepts `dt` on the system `update` and does not read it
+
+A stale entity is not visited, because the query yields live entities only. A test destroys an entity, recycles the index with a new generation, and checks that the tie key uses the new generation.
+
+The names `ecs::World`, `ecs::EPhase::Late`, `ecs::DependsOn<>`, and `ecs::EStatus::CycleDetected` are taken from the agreed ECSFramework contract. The header paths and the CMake target name are not pinned yet. See open questions.
+
+## Lighting
+
+Compared approaches:
+
+Forward, with CPU tile culling. Each sprite samples albedo and normal and shades the lights in its screen tile, plus the global directional list and the ambient term. Opaque and blended sprites share that path. Culling is a deterministic CPU loop. GL 4.1 is enough.
+
+Deferred 2D G-buffer. The geometry pass writes albedo, normal, and material to render targets. A lighting pass shades in screen space. Many lights are cheaper. Blended sprites do not belong in a G-buffer, and blended sprites are the common 2D case, so a deferred renderer still keeps a forward pass. It also costs extra bandwidth, which is the usual 2D limit on integrated GPUs.
+
+Recommendation: forward plus CPU tile culling. Deferred is the wrong default for blended sprites, and it needs more of GL than a 4.1 forward shader does. Revisit only if an opaque-heavy scene has thousands of lights.
+
+The fragment shader reconstructs a tangent basis from the sprite's 2D rotation (the matrix columns), samples the normal map as a linear texture, scales xy by `normal_scale`, renormalizes, and evaluates Lambertian response in linear color. Directional and point lights use that normal. Spot lights use it too, with an inner and outer cone. Ambient ignores the normal.
+
+## GL loader
+
+`tools/gen_gl_loader.py` will read Khronos `gl.xml` and emit `src/gl/generated/gl_functions.hpp` and `gl_functions.cpp`. Those generated files are committed. A normal configure or build does not run the script and does not download `gl.xml`.
+
+Reasons:
+
+- The build stays hermetic. A machine without Python or without network access still compiles.
+- The set of entry points is a diff a reviewer can read.
+- `command_hash` does not depend on a generator running at build time.
+
+The script records the `gl.xml` URL and hash in `tools/gl_loader.lock` and is run by hand when the pinned GL surface changes. The generator is not in this change. The task is in `PLAN.md`.
+
+The loader is not a public header. It loads 4.1 core entry points and the extensions required to create a 4.1 core context (`wglCreateContextAttribsARB`, `glXCreateContextAttribsARB`). It does not load 4.2+ entry points.
+
+## Testing
+
+GoogleTest is pinned by URL and hash in the root `CMakeLists.txt` (v1.15.2). It is not installed.
+
+Core tests build a `RenderScene` in memory and compare the command stream and `command_hash`. They do not open a window. Required cases include 0 sprites, 1 sprite, many sprites, a full capacity, a stale material handle, an empty scene, non-finite floats, `-0` versus `+0`, and `CommandBuild.one_thread_matches_n_threads`.
+
+ECS tests build an ECSFramework `World`, run Late, and compare `command_hash` to a scene filled by hand from the same sprites. Required cases include an empty world, an empty query, one entity, many entities, a stale entity id reused with a new generation, and a `DependsOn<>` cycle (`EStatus::CycleDetected` plus the path). The 1-vs-N test is repeated on extraction when extraction itself is parallel. v1 extraction sorts on the caller, so the mandatory thread test is the Core build test.
+
+Backend tests create an offscreen GL 4.1 core context and read pixels with `glReadPixels`.
+
+Linux, verified on the development VM (Mesa 25.2.8, llvmpipe LLVM 20.1.2):
+
+- Create a GLX pbuffer (`GLX_PBUFFER_BIT`, 4.1 core via `glXCreateContextAttribsARB`). No window is mapped. EGL is not used.
+- The pbuffer needs an X display. On this VM `DISPLAY=:1` already works with `LIBGL_ALWAYS_SOFTWARE=1`. With `DISPLAY` unset, `XOpenDisplay` fails. Start `Xvfb` and point `DISPLAY` at it when that happens.
+- Mesa may report `4.5 (Core Profile)` for a 4.1 request. Accept any core context whose version is at least 4.1, and only call 4.1 entry points.
+
+A clear-color test is exact on any renderer. A shaded golden image runs only when `GL_RENDERER` contains `llvmpipe`. Otherwise the test `GTEST_SKIP`s after the clear-color check, so a different GPU does not fail a llvmpipe image and does not count as a pass of that image. Channel tolerance for the llvmpipe golden is 1 level in 8-bit RGBA. That tolerance is not a hash. The hash remains the CPU stream.
+
+Windows golden tests will use a hidden window and an FBO. They are compiled under MSVC and run on a Windows machine. They are not run here.
+
+## Performance
+
+Targets, measured later by a harness outside the library (so the library still has no `std::chrono`):
+
+| Scene | Budget |
+| --- | --- |
+| 100000 sprites, 8 materials, 64 point lights, one directional light, 1920x1080, all visible | `build_commands` median ≤ 2 ms at 8 threads, after 10 warmup iterations and 50 samples |
+| The same scene on the GPU, forward tiled, discrete GPU | frame median ≤ 4 ms, timer query, not llvmpipe |
+| Draw count for that scene, one layer | 8 instanced draws (one per material) plus the clear |
+
+The harness checks that `command_hash` matches the 1-thread hash on every sample. llvmpipe is for correctness, not for the GPU budget. The steady-state CPU check is a second build into pre-reserved stream storage that returns `Ok` without growing `draw_capacity` or `instance_capacity`.
+
+Proposed caps, used by those budgets: 256 lights, 16 lights per tile, 4 directional lights, tile 128 px, 2 frames in flight.
+
+## Decisions locked here
+
+- Namespaces `rf`, `rf::core`, `rf::ecs`, `rf::gl`, `rf::platform`. Platform code ships inside `Rendering.Backend.OpenGL`.
+- OpenGL 4.1 core only, including the upload path. No persistent mapping.
+- Forward lighting with CPU tile culling. Not a deferred G-buffer.
+- Generated GL loader sources are committed. The generator does not run at build time.
+- Linux offscreen tests use a GLX pbuffer and llvmpipe, with Xvfb when there is no display.
+- Handles are index plus generation. Generation 0 is empty.
+- The caller owns `RenderScene` and `CommandStream` storage.
+- Pivot is the sprite center. World and window are y-up.
+- `command_hash` is FNV-1a 64 over the canonical stream, on the calling thread.
+
+## Open questions
+
+1. ECSFramework's CMake target name, public header paths, and the concrete types for `World`, entity id, phase, `DependsOn<>`, and system registration. This tree records the submodule URL and does not yet record a commit pin, because that repository was not readable from the environment that opened the pull request. `SceneBinding` exists so extraction can find the caller's `RenderScene` without a process-global pointer. If ECSFramework already has a world context pointer, `SceneBinding` should be deleted in favor of that.
+2. Confirm y-up world and a center pivot. The alternative is y-down pixel space and a top-left pivot.
+3. Confirm that a missing normal map is `InvalidArgument`, rather than an implicit flat normal `(0, 0, 1)`.
+4. Spot lights are in the `ELightType` set. Confirm they stay in v1.
+5. Confirm the per-tile overflow policy: keep the 16 highest intensities, tie-break by lower `tie`, count the drops. The alternative is to fail the build with `OutOfCapacity`.
+6. If ECSFramework already publishes a 64-bit hash helper for `state_hash`, `command_hash` should call that helper so both hashes share one implementation. The byte layout above stays the render contract either way.
+7. Confirm v1 creates its own windows and does not adopt a foreign `HWND` or X window.

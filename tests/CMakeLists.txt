@@ -16,8 +16,15 @@ add_executable(
     ecs/extract_test.cpp)
 target_link_libraries(rf_ecs_tests PRIVATE Rendering.ECS GTest::gtest_main rf_warnings)
 
-add_executable(rf_gl_tests gl/module_info_test.cpp gl/window_test.cpp gl/gl_context_test.cpp)
+add_executable(
+    rf_gl_tests
+    gl/module_info_test.cpp
+    gl/window_test.cpp
+    gl/gl_context_test.cpp
+    gl/gl_loader_test.cpp)
 target_link_libraries(rf_gl_tests PRIVATE Rendering.Backend.OpenGL GTest::gtest_main rf_warnings)
+target_include_directories(rf_gl_tests PRIVATE "${CMAKE_SOURCE_DIR}/src/gl")
+target_compile_definitions(rf_gl_tests PRIVATE "RF_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 if(WIN32)
     find_package(OpenGL REQUIRED)
     target_link_libraries(rf_gl_tests PRIVATE OpenGL::GL)

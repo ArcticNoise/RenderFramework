@@ -1147,7 +1147,23 @@ The fragment shader reconstructs a tangent basis from the sprite's 2D rotation (
 
 ## GL loader
 
-`tools/gen_gl_loader.py` will read Khronos `gl.xml` and emit `src/gl/generated/gl_functions.hpp` and `gl_functions.cpp`. Those generated files are committed. A normal configure or build does not run the script and does not download `gl.xml`.
+`tools/gen_gl_loader.py` reads the pinned Khronos registry and emits `src/gl/generated/gl_functions.hpp` and `src/gl/generated/gl_functions.cpp`. Those generated files are committed. Configure and build do not run the script and do not download the registry. The script is run by hand when the pinned surface changes:
+
+```sh
+python3 tools/gen_gl_loader.py
+```
+
+`--out DIR` writes the two files there instead of `src/gl/generated/`. Two runs with the same pin write the same bytes. Regeneration needs `clang-format` on `PATH` so the emitted sources match `.clang-format`. The build does not need Python or `clang-format`.
+
+The registry input is committed under `tools/khronos/` so a re-run needs no network. `tools/gl_loader.lock` records, for each file, the upstream URL, the SHA-256, and the local path. The script checks those hashes and refuses to emit on a mismatch. It does not fetch. The pin is OpenGL-Registry commit `1cdd228e34966dd6b95bd203e9f84faba0f371a1`. The files are Apache-2.0.
+
+| Local file | What it supplies |
+| --- | --- |
+| `tools/khronos/gl.xml` | OpenGL commands |
+| `tools/khronos/glx.xml` | `glXCreateContextAttribsARB` |
+| `tools/khronos/wgl.xml` | `wglCreateContextAttribsARB` |
+
+`glXCreateContextAttribsARB` and `wglCreateContextAttribsARB` are not in `gl.xml`. The loader still needs them, so the generator reads the GLX and WGL registries as well as `gl.xml`.
 
 Reasons:
 
@@ -1155,9 +1171,40 @@ Reasons:
 - The set of entry points is a diff a reviewer can read.
 - `command_hash` does not depend on a generator running at build time.
 
-The script records the `gl.xml` URL and hash in `tools/gl_loader.lock` and is run by hand when the pinned GL surface changes. The generator is not in this change. The task is in `PLAN.md`.
+The loader is not a public header. `include/rf/rf.hpp` does not include it. It lives in `namespace rf::gl`.
 
-The loader is not a public header. It loads 4.1 core entry points and the extensions required to create a 4.1 core context (`wglCreateContextAttribsARB`, `glXCreateContextAttribsARB`). It does not load 4.2+ entry points.
+It loads every command that remains in the OpenGL 4.1 core profile: API `gl`, versions 1.0 through 4.1, requirements with no profile or profile `core`, after removals with profile `core`. Compatibility-only commands are not loaded. It also loads the extension required to create a 4.1 core context on the platform being compiled: `glXCreateContextAttribsARB` on Linux, `wglCreateContextAttribsARB` on Windows. It does not load 4.2 or newer commands, and it does not load any other extension. A 4.3 name such as `glDispatchCompute` is not declared. `glCreateShader` is declared.
+
+The header does not include Win32, X11, or OpenGL headers. Platform context-creation parameters that are pointers (`Display*`, `GLXFBConfig`, `GLXContext`, `HDC`, `HGLRC`) are `void*` in this header. `Bool` is `int`. The registry signatures are checked by the generator before those opaque types are emitted.
+
+```cpp
+namespace rf::gl
+{
+    constexpr std::uint32_t k_gl_function_count;
+
+    using ProcAddress = void* (*)(const char* name);
+
+    EStatus load_functions();
+    EStatus load_functions(ProcAddress get_proc);
+}
+```
+
+`k_gl_function_count` is the number of entry points this platform loads (the 4.1 core commands plus the one context-creation command). Each entry point is an `extern` function pointer in `namespace rf::gl`, named with the registry name (`glCreateShader`). The pointers start null. `load_functions` does not throw.
+
+`load_functions()` checks, in order:
+
+1. No current context is `Unsupported`. Linux uses `glXGetCurrentContext()`. Windows uses `wglGetCurrentContext()`. Pointers are unchanged. No entry point is queried.
+2. Otherwise it loads through the platform getter and uses the checks below.
+
+`load_functions(get_proc)` checks, in order:
+
+1. `get_proc == nullptr` is `InvalidArgument`. Pointers are unchanged. `get_proc` is not called.
+2. Names are queried in ascending order: the 4.1 core commands, then the platform context-creation command. The first null address is `Unsupported`. Pointers are unchanged. Later names are not queried.
+3. On success every required pointer is stored, then the function returns `Ok`.
+
+A later success replaces the pointers. A later failure leaves the previous pointers in place.
+
+Linux resolves every name with `glXGetProcAddress`, including OpenGL 1.0 and 1.1. Windows tries `wglGetProcAddress` first. A null return or a failure sentinel (`1`, `2`, `3`, or `-1`) falls through to `GetProcAddress` on `opengl32.dll`, which is where OpenGL 1.0 and 1.1 entry points are exported. If that is also null, the entry point is missing.
 
 ## Testing
 
@@ -1168,6 +1215,8 @@ Core tests build a `RenderScene` in memory and compare the command stream and `c
 ECS tests build an ECSFramework `World`, run Late, and compare `command_hash` to a scene filled by hand from the same sprites. Required cases include an empty world, an empty query, one entity, many entities, a stale entity id reused with a new generation, and a `DependsOn<>` cycle (`ecs::EStatus::CycleDetected`, with `last_error()` the path). The 1-vs-N test is repeated on extraction when extraction itself is parallel. v1 extraction sorts on the caller, so the mandatory thread test is the Core build test. A world-level test still compares `state_hash()` at `thread_count` 1 and N.
 
 Backend tests create an offscreen GL 4.1 core context and read pixels with `glReadPixels`. Window tests open a hidden window, `poll`, and `destroy`. They run when a display is available. On Linux that is `DISPLAY` or Xvfb. When `DISPLAY` is unset they skip, and a window create with no display returns `BackendFailure` rather than aborting. Window tests do not create a GL context. The context test creates a 64 by 64 offscreen context, calls `make_current`, and reads `glGetString(GL_VERSION)` and `GL_RENDERER`. It does not read pixels. A context create with no display returns `BackendFailure`. When the display is unset, or a 4.1 core context cannot be created, that success test skips. `LIBGL_ALWAYS_SOFTWARE=1` asks Mesa for llvmpipe. The test then requires `llvmpipe` in `GL_RENDERER`.
+
+The loader test runs the generator twice and compares the bytes. It reads the generated header: `glCreateShader` is present and a 4.3-only name (`glDispatchCompute`) is not. A null getter is `InvalidArgument`. A missing entry point is `Unsupported` and does not change pointers. With no current context, `load_functions()` is `Unsupported`. That case does not need a display. After `make_current` on the 64 by 64 offscreen context, `load_functions()` is `Ok` and `glCreateShader` creates a vertex shader. That success path skips when the display is unset or a 4.1 core context cannot be created. `LIBGL_ALWAYS_SOFTWARE=1` still requires `llvmpipe` in `GL_RENDERER`.
 
 Linux, verified on the development VM (Mesa 25.2.8, llvmpipe LLVM 20.1.2):
 
@@ -1198,7 +1247,7 @@ Proposed caps, used by those budgets: 256 lights, 16 lights per tile, 4 directio
 - Namespaces `rf`, `rf::core`, `rf::ecs`, `rf::gl`, `rf::platform`. Platform code ships inside `Rendering.Backend.OpenGL`.
 - OpenGL 4.1 core only, including the upload path. No persistent mapping.
 - Forward lighting with CPU tile culling. Not a deferred G-buffer.
-- Generated GL loader sources are committed. The generator does not run at build time.
+- Generated GL loader sources are committed. The generator does not run at build time. The pinned inputs are `tools/khronos/gl.xml`, `glx.xml`, and `wgl.xml`, with URL and SHA-256 in `tools/gl_loader.lock`. A missing entry point is `Unsupported`.
 - Linux offscreen tests use a GLX pbuffer and llvmpipe, with Xvfb when there is no display.
 - Handles are index plus generation. Generation 0 is empty for a GPU or material handle.
 - `ecs::Entity` tie-break fields are `index` then `generation`. `is_null()` is `index == 0`. Index 0 is never issued. The first generation of an index is 0. `kNullEntity` is `{0, 0}`.

@@ -7,7 +7,7 @@ description: Public API of the rf render framework. Read this before including h
 
 C++20 static libraries. Namespace root `rf`. Public headers are only under `include/rf/`. The umbrella is `include/rf/rf.hpp`.
 
-This document matches the `rf` headers. Lights and the GL device are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, ECS extraction, and the platform window and offscreen GL context below are. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
+This document matches the `rf` headers. Lights and the GL device are specified in `docs/design.md` and are not in the `rf` headers yet. The GL loader is not a public header; it is described below and lives in `src/gl/generated/`. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, ECS extraction, and the platform window and offscreen GL context below are. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
 
 ## Libraries
 
@@ -824,6 +824,25 @@ The header includes `EStatus.hpp` and forward-declares `Window` and `GlContextDe
 `make_current` on a context that is not open is `Unsupported`. On an open context it binds that context and returns `Ok`. A second call is `Ok`. A failed bind is `BackendFailure` and leaves the context open. `destroy` on a context that is not open is `Ok`. `destroy` of an open context unbinds it when it is current and returns `Ok`. A second `destroy` is `Ok`.
 
 Tests that create a context need a display. On Linux that is `DISPLAY`, including Xvfb. When `DISPLAY` is unset those tests skip, and `create` returns `BackendFailure`. When a 4.1 core context cannot be created, the success test skips. `LIBGL_ALWAYS_SOFTWARE=1` selects llvmpipe, and the test then requires that name in `GL_RENDERER`.
+
+## GL loader
+
+Not a public header. `include/rf/rf.hpp` does not include it. The committed sources are `src/gl/generated/gl_functions.hpp` and `src/gl/generated/gl_functions.cpp`, in namespace `rf::gl`. `tools/gen_gl_loader.py` writes them from the pinned Khronos files `tools/khronos/gl.xml`, `glx.xml`, and `wgl.xml`. `tools/gl_loader.lock` records each file's URL and SHA-256. Configure and build do not run the script and do not download the registry.
+
+The loaded set is every OpenGL 4.1 core command, plus `glXCreateContextAttribsARB` on Linux and `wglCreateContextAttribsARB` on Windows. `glCreateShader` is one of them. A 4.3 command such as `glDispatchCompute` is not declared. `k_gl_function_count` is the count for this platform.
+
+```cpp
+using ProcAddress = void* (*)(const char* name);
+
+EStatus load_functions();
+EStatus load_functions(ProcAddress get_proc);
+```
+
+`EStatus` is `rf::core::EStatus`. The pointers start null. `load_functions` does not throw. On failure the pointers are unchanged.
+
+`load_functions()` with no current context is `Unsupported`. It does not query entry points. Linux uses `glXGetProcAddress`. Windows uses `wglGetProcAddress`, then `GetProcAddress` on `opengl32.dll` when the WGL query is null or a sentinel `1`, `2`, `3`, or `-1`.
+
+`load_functions(get_proc)` checks, in order: a null `get_proc` is `InvalidArgument`; the first missing name, queried in ascending order, is `Unsupported` and later names are not queried. On success every required pointer is stored. A later failure leaves the previous pointers in place.
 
 ## Version
 

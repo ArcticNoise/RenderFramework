@@ -51,6 +51,7 @@ add_library(Rendering.ECS STATIC
     src/ecs/extract_sprites.cpp
     src/ecs/module_info.cpp)
 set(RF_GL_PLATFORM_SOURCES
+    src/gl/generated/gl_functions.cpp
     src/gl/platform/event_queue.cpp
     src/gl/platform/gl_context.cpp
     src/gl/platform/gl_version.cpp
@@ -76,6 +77,8 @@ foreach(target Rendering.Core Rendering.ECS Rendering.Backend.OpenGL)
     target_link_libraries(${target} PRIVATE rf_warnings)
     target_compile_features(${target} PUBLIC cxx_std_20)
 endforeach()
+
+target_include_directories(Rendering.Backend.OpenGL PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gl)
 
 target_link_libraries(Rendering.Core PUBLIC Threads::Threads)
 target_link_libraries(Rendering.ECS PUBLIC Rendering.Core)

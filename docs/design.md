@@ -573,7 +573,9 @@ GPU upload stays inside GL 4.1 core, because persistent mapped buffers (`glBuffe
 
 ### Frame lifetime
 
-`include/rf/core/frame_ring.hpp`
+Each public type has its own header. `k_frames_in_flight_default` lives with the desc it defaults.
+
+`include/rf/core/frame_ring_desc.hpp`
 
 ```cpp
 struct FrameRingDesc
@@ -583,7 +585,13 @@ struct FrameRingDesc
 };
 
 constexpr std::uint32_t k_frames_in_flight_default = 2;
+```
 
+There are no default member initializers. Value-initialization zeroes both fields. `FrameRingDesc` is trivially copyable and trivially destructible. `k_frames_in_flight_default` is `2`. `init` does not substitute it: a caller who wants that count passes it.
+
+`include/rf/core/frame_slot.hpp`
+
+```cpp
 struct FrameSlot
 {
     std::uint64_t epoch;
@@ -593,7 +601,78 @@ struct FrameSlot
 };
 ```
 
-`frames_in_flight` is 2 unless the caller passes another value in `1..4`. Epoch `n` uses slot `n % frames_in_flight`. A GPU resource destroyed while a submitted epoch still references it stays alive until that epoch's fence signals. The deletion queue is ordered by epoch, not by pointer.
+The header includes `buffer_handle.hpp`. There are no default member initializers. Value-initialization zeroes the record, including an empty `instance_buffer`. `FrameSlot` is trivially copyable and trivially destructible.
+
+`include/rf/core/frame_ring.hpp`
+
+```cpp
+class FrameRing
+{
+public:
+    FrameRing();
+    ~FrameRing();
+
+    FrameRing(const FrameRing&) = delete;
+    FrameRing& operator=(const FrameRing&) = delete;
+
+    EStatus init(const FrameRingDesc& desc);
+    EStatus select(std::uint64_t epoch, std::uint32_t& slot_index);
+    EStatus slot(std::uint32_t index, FrameSlot& out) const;
+    EStatus complete_fence(std::uint64_t epoch);
+    EStatus destroy(std::uint64_t epoch, const BufferHandle& handle);
+    EStatus destroy(std::uint64_t epoch, const TextureHandle& handle);
+    EStatus destroy(std::uint64_t epoch, const PipelineHandle& handle);
+    EStatus resolve(const BufferHandle& handle) const;
+    EStatus resolve(const TextureHandle& handle) const;
+    EStatus resolve(const PipelineHandle& handle) const;
+};
+```
+
+The header includes `frame_slot.hpp` and `EStatus.hpp` and forward-declares `FrameRingDesc`, `BufferHandle`, `TextureHandle`, and `PipelineHandle`. `FrameRing` owns the deletion queue. It is not copyable and not trivially copyable. The destructor frees that queue and does not throw. A default-constructed ring is not initialized.
+
+This is the CPU-side slot table. It does not create GPU objects and it does not call OpenGL. `instance_buffer` stays `{0, 0}`. `frames_in_flight` is `k_frames_in_flight_default` unless the caller passes another value in `1..4`. Epoch `n` uses slot `n % frames_in_flight`. A GPU resource destroyed while a submitted epoch still references it stays alive until that epoch's fence signals. The deletion queue is ordered by epoch, not by pointer or handle index. `TextureHandle`, `BufferHandle`, and `PipelineHandle` are the GPU resources. `MaterialHandle` is CPU data and is not a queue entry.
+
+`init` checks, in order:
+
+1. `frames_in_flight == 0` or `frames_in_flight > 4` is `InvalidArgument`.
+2. `frames_in_flight > 1` and `instance_capacity > uint32_max / (frames_in_flight - 1)` is `InvalidArgument`. The product is the last slot's instance offset.
+3. The ring is already initialized is `InvalidArgument`.
+
+On failure the ring is unchanged. On success each slot `i` in `0 .. frames_in_flight - 1` stores `epoch == 0`, an empty buffer, `instance_offset == i * instance_capacity`, and `instance_capacity` from the desc. Offsets and capacities are instance counts, not bytes. No epoch is selected. The queue is empty. `instance_capacity == 0` is valid.
+
+`select` checks, in order:
+
+1. The ring is not initialized is `InvalidArgument`.
+2. No epoch has been selected and `epoch != 0` is `InvalidArgument`. The first epoch is `0`.
+3. An epoch has been selected and `epoch > latest + 1` is `InvalidArgument`. Epochs do not skip.
+4. An epoch has been selected and `epoch < latest` is `InvalidArgument`. An older epoch is not reselected.
+5. `epoch == latest` writes `slot_index = epoch % frames_in_flight` and returns `Ok`. The slot is unchanged.
+6. Otherwise the index is `epoch % frames_in_flight`. That slot is still held by an open fence is `OutOfCapacity`.
+
+On failure `slot_index` is unchanged and no slot is written. On success of a new epoch the slot's `epoch` becomes that epoch, its fence is open, and `instance_offset`, `instance_capacity`, and `instance_buffer` stay as `init` wrote them.
+
+`slot` checks, in order: the ring is not initialized is `InvalidArgument`; `index >= frames_in_flight` is `InvalidArgument`. On failure `out` is unchanged. On success `out` is a copy of that slot. Before the first `select` of a slot, `epoch` is still `0`.
+
+`complete_fence` checks, in order:
+
+1. The ring is not initialized is `InvalidArgument`.
+2. No epoch has been selected, or `epoch` is greater than the latest selected epoch, is `InvalidArgument`.
+3. The slot `epoch % frames_in_flight` still stores that epoch and its fence is open: the fence closes and every queue entry with that epoch is retired. Returns `Ok`.
+4. That slot already moved to a later epoch, or its fence is already closed, returns `Ok`. The fence is a latch.
+
+On failure the queue and the fences are unchanged. Retirement removes only the signaled epoch. A later epoch's entries stay, in their previous relative order.
+
+`destroy` checks, in order:
+
+1. The ring is not initialized is `InvalidArgument`.
+2. `handle.generation == 0` is `InvalidArgument`.
+3. That epoch is not a selected epoch whose fence is still open is `InvalidArgument`.
+4. The same kind, index, generation, and epoch is already queued returns `Ok` and does not grow the queue.
+5. The queue cannot grow returns `OutOfMemory` and leaves the queue unchanged.
+
+On success the entry is inserted so the queue stays ordered by ascending epoch. Equal epochs keep insertion order. Handle index is not a key. A second `destroy` of the same resource for a different still-open epoch appends another entry. `resolve` stays `Ok` until every such entry is retired.
+
+`resolve` checks, in order: the ring is not initialized is `InvalidArgument`; `handle.generation == 0` is `StaleHandle`; an entry with that kind, index, and generation is still queued returns `Ok`; otherwise `StaleHandle`. A retired resource is `StaleHandle`.
 
 `build_commands` itself does not talk to the GPU. It writes a `CommandStream` whose instance storage the caller reserved. Growth past `instance_capacity` or `draw_capacity` returns `EStatus::OutOfCapacity`. The steady-state check is that a second build into the same reserved storage does not grow those counts' capacities.
 

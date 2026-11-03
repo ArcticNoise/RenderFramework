@@ -42,6 +42,7 @@ find_package(Threads REQUIRED)
 add_library(Rendering.Core STATIC
     src/core/build_commands.cpp
     src/core/camera_matrices.cpp
+    src/core/frame_ring.cpp
     src/core/command_stream.cpp
     src/core/module_info.cpp
     src/core/render_scene.cpp)

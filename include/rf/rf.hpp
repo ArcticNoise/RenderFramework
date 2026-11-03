@@ -11,6 +11,9 @@
 #include <rf/core/camera_matrices.hpp>
 #include <rf/core/command_stream.hpp>
 #include <rf/core/draw_sprites_command.hpp>
+#include <rf/core/frame_ring.hpp>
+#include <rf/core/frame_ring_desc.hpp>
+#include <rf/core/frame_slot.hpp>
 #include <rf/core/gpu_sprite_instance.hpp>
 #include <rf/core/material_desc.hpp>
 #include <rf/core/material_handle.hpp>

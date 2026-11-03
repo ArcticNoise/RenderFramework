@@ -7,7 +7,7 @@ description: Public API of the rf render framework. Read this before including h
 
 C++20 static libraries. Namespace root `rf`. Public headers are only under `include/rf/`. The umbrella is `include/rf/rf.hpp`.
 
-This document matches the `rf` headers. Lights, the backend, and ECS extraction are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, and the single-thread command build below are. The ECS calls in `docs/design.md` match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
+This document matches the `rf` headers. Lights, the backend, and ECS extraction are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, and the frame ring below are. The ECS calls in `docs/design.md` match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
 
 ## Libraries
 
@@ -469,6 +469,71 @@ ty = y
 Clear color and the clip matrix store `-0` as `+0` too. `stats.sprite_count` is the scene sprite count. `stats.batch_count` is the draw count. `stats.clipped_lights` is `0`. Counts are replaced. Capacities are not modified. A second build of the same scene writes the same bytes and the same hash.
 
 The empty scene is `sprite_count == 0`, `material_count == 0`, and a camera `camera_matrices` accepts: center `(0, 0)`, `half_extent_y == 1`, `aspect == 1`, viewport extent `(1, 1)`, clear `(0, 0, 0, 0)`. It returns `Ok`, no draws, `ranges_used == 0`, and stored `clip[12]` and `clip[13]` are `+0`. A default scene is `InvalidArgument` because `aspect == 0`. Two empty builds hash equal.
+
+## Frame ring description
+
+`include/rf/core/frame_ring_desc.hpp`
+
+```cpp
+struct FrameRingDesc
+{
+    std::uint32_t frames_in_flight;
+    std::uint32_t instance_capacity;
+};
+
+constexpr std::uint32_t k_frames_in_flight_default = 2;
+```
+
+There are no default member initializers. Value-initialization zeroes both fields. The record is trivially copyable and trivially destructible. `k_frames_in_flight_default` is `2`. `init` does not substitute it.
+
+## Frame slot
+
+`include/rf/core/frame_slot.hpp`
+
+```cpp
+struct FrameSlot
+{
+    std::uint64_t epoch;
+    BufferHandle instance_buffer;
+    std::uint32_t instance_offset;
+    std::uint32_t instance_capacity;
+};
+```
+
+The header includes `buffer_handle.hpp`. There are no default member initializers. Value-initialization zeroes the record, including an empty buffer. The record is trivially copyable and trivially destructible. `instance_offset` and `instance_capacity` are instance counts.
+
+## Frame ring
+
+`include/rf/core/frame_ring.hpp`
+
+```cpp
+class FrameRing
+{
+public:
+    FrameRing();
+    ~FrameRing();
+
+    FrameRing(const FrameRing&) = delete;
+    FrameRing& operator=(const FrameRing&) = delete;
+
+    EStatus init(const FrameRingDesc& desc);
+    EStatus select(std::uint64_t epoch, std::uint32_t& slot_index);
+    EStatus slot(std::uint32_t index, FrameSlot& out) const;
+    EStatus complete_fence(std::uint64_t epoch);
+    EStatus destroy(std::uint64_t epoch, const BufferHandle& handle);
+    EStatus destroy(std::uint64_t epoch, const TextureHandle& handle);
+    EStatus destroy(std::uint64_t epoch, const PipelineHandle& handle);
+    EStatus resolve(const BufferHandle& handle) const;
+    EStatus resolve(const TextureHandle& handle) const;
+    EStatus resolve(const PipelineHandle& handle) const;
+};
+```
+
+The header includes `frame_slot.hpp` and `EStatus.hpp` and forward-declares `FrameRingDesc`, `BufferHandle`, `TextureHandle`, and `PipelineHandle`. `FrameRing` owns the deletion queue. It is not copyable. The destructor frees that queue and does not throw. A default-constructed ring is not initialized. The ring does not create GPU objects. `instance_buffer` stays `{0, 0}`.
+
+`frames_in_flight` must be `1..4`. `0` and `5` are `InvalidArgument`. Epoch `n` uses slot `n % frames_in_flight`. The first selected epoch is `0`. Later epochs do not skip and do not go backwards. Reselecting the latest epoch returns its slot and does not change it. A slot whose fence is still open cannot be taken by the next epoch: `select` returns `OutOfCapacity` and leaves `slot_index` unchanged. `complete_fence` is the latch that retires queue entries for that epoch. A GPU resource destroyed while that epoch is still open stays live (`resolve` is `Ok`) until the fence signals, then `resolve` is `StaleHandle`. The queue is ordered by ascending epoch. Equal epochs keep insertion order. Handle index is not the order. The same kind, index, generation, and epoch is not queued twice. A second open epoch can queue the same resource again, and `resolve` stays `Ok` until every entry is retired. `TextureHandle`, `BufferHandle`, and `PipelineHandle` are the queued kinds. Generation `0` cannot be destroyed. `init` of an already initialized ring is `InvalidArgument` and leaves it unchanged. On failure, output parameters are unchanged.
+
+`init` checks, in order: `frames_in_flight` outside `1..4` is `InvalidArgument`; `frames_in_flight > 1` and `instance_capacity > uint32_max / (frames_in_flight - 1)` is `InvalidArgument`; already initialized is `InvalidArgument`. On success slot `i` stores offset `i * instance_capacity` and the desc capacity. `instance_capacity == 0` is valid.
 
 ## Version
 

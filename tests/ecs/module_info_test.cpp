@@ -1,6 +1,6 @@
-#include <rf/ecs/module_info.hpp>
-
 #include <gtest/gtest.h>
+
+#include <rf/ecs/module_info.hpp>
 
 TEST(ModuleInfo, name_is_rendering_ecs)
 {

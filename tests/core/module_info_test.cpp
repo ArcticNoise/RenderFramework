@@ -1,6 +1,6 @@
-#include <rf/rf.hpp>
-
 #include <gtest/gtest.h>
+
+#include <rf/rf.hpp>
 
 TEST(ModuleInfo, name_is_rendering_core)
 {

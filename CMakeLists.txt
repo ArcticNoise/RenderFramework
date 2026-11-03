@@ -37,6 +37,8 @@ else()
             -fno-fast-math)
 endif()
 
+find_package(Threads REQUIRED)
+
 add_library(Rendering.Core STATIC
     src/core/build_commands.cpp
     src/core/camera_matrices.cpp
@@ -52,6 +54,7 @@ foreach(target Rendering.Core Rendering.ECS Rendering.Backend.OpenGL)
     target_compile_features(${target} PUBLIC cxx_std_20)
 endforeach()
 
+target_link_libraries(Rendering.Core PUBLIC Threads::Threads)
 target_link_libraries(Rendering.ECS PUBLIC Rendering.Core)
 target_link_libraries(Rendering.Backend.OpenGL PUBLIC Rendering.Core)
 

@@ -5,3 +5,5 @@ CMakeUserPresets.json
 .vs/
 .idea/
 .cache/
+__pycache__/
+*.pyc

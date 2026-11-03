@@ -6,4 +6,4 @@ namespace rf::gl
     {
         static const char* name();
     };
-}
+} // namespace rf::gl

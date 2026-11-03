@@ -10,3 +10,5 @@ target_link_libraries(rf_gl_tests PRIVATE Rendering.Backend.OpenGL GTest::gtest_
 add_test(NAME rf_core_tests COMMAND rf_core_tests)
 add_test(NAME rf_ecs_tests COMMAND rf_ecs_tests)
 add_test(NAME rf_gl_tests COMMAND rf_gl_tests)
+
+add_custom_target(rf_tests DEPENDS rf_core_tests rf_ecs_tests rf_gl_tests)

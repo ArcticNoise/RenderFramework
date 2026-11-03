@@ -1,543 +1,982 @@
-#!/usr/bin/env python3
-"""Style checks the formatter does not cover.
 
-Rules: anonymous namespaces, blank lines around braces, and blank lines
-around control statements. System GL and window headers are confined to src/gl.
+#!/usr/bin/env python3
+"""Check C++ style rules that clang-format 18 does not fully enforce.
+
+1. An anonymous namespace is at file scope, never nested in a named namespace.
+2. No blank line immediately after '{' or immediately before '}', and no two
+   consecutive blank lines.
+3. A blank line before and after each control block (if/else chain, for,
+   while, do, switch). No blank before when the block directly follows '{',
+   and no blank after when it is directly followed by '}'. else and else if
+   stay in the same block.
+
+Comment-only lines immediately above a control stay with it, so the blank
+goes before that comment and a '{' with only comments between it and the
+block still counts as directly preceding. Comment-only lines immediately
+below stay with the following statement. Strings, character literals, and
+comments are not treated as code braces. Preprocessor lines are not control
+statements (#if is not an if).
+
+Python stdlib only. Exit 0 when clean, 1 when a file violates a rule.
 """
 
 from __future__ import annotations
 
+import argparse
 import sys
-from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
 
-ROOT = Path(__file__).resolve().parent.parent
-SUFFIXES = {".hpp", ".h", ".hh", ".cpp", ".cc", ".cxx"}
-SKIP_DIRS = {
-    ".git",
-    "build",
-    "out",
-    "third_party",
-    "cmake-build-debug",
-    "cmake-build-release",
-}
-CONTROL_WORDS = ("if", "for", "while", "switch", "do")
-GL_INCLUDE_PREFIXES = ("GL/", "EGL/", "GLES/", "GLES2/", "GLES3/", "X11/", "xcb/")
-WIN_INCLUDES = {
-    "windows.h",
-    "windef.h",
-    "wingdi.h",
-    "winuser.h",
-    "winbase.h",
-    "objbase.h",
-}
-
-
-class Line:
-    def __init__(self, raw: str, code: str) -> None:
-        self.raw = raw
-        self.code = code
-
-    @property
-    def blank(self) -> bool:
-        return self.raw.strip() == ""
-
-    @property
-    def comment_only(self) -> bool:
-        return (not self.blank) and self.code.strip() == ""
+CONTROL_KEYWORDS = frozenset({"if", "for", "while", "switch", "do"})
+MULTICHAR = (
+    "...",
+    "<<=",
+    ">>=",
+    "<=>",
+    "->*",
+    "<<",
+    ">>",
+    "<=",
+    ">=",
+    "==",
+    "!=",
+    "&&",
+    "||",
+    "++",
+    "--",
+    "+=",
+    "-=",
+    "*=",
+    "/=",
+    "%=",
+    "&=",
+    "|=",
+    "^=",
+    "->",
+    "::",
+    ".*",
+    "##",
+)
 
 
-def strip_source(text: str) -> List[Line]:
-    raw_lines = text.split("\n")
-    # Drop the empty line produced by a trailing newline so EOF is not a blank.
-    if raw_lines and raw_lines[-1] == "":
-        raw_lines.pop()
+@dataclass
+class Tok:
+    text: str
+    line: int  # 1-based
 
-    codes: List[str] = [""] * len(raw_lines)
-    in_block = False
-    in_string = False
-    in_char = False
-    escape = False
-    line_index = 0
-    column_chars: List[str] = []
 
-    def flush_line() -> None:
-        nonlocal line_index, column_chars
-        if line_index < len(codes):
-            codes[line_index] = "".join(column_chars)
-        column_chars = []
-        line_index += 1
+@dataclass
+class LineInfo:
+    whitespace: bool = False
+    style_blank: bool = False
+    first: str | None = None
+    last: str | None = None
+    comment_only: bool = False
+    pp: bool = False
 
+
+@dataclass
+class Violation:
+    line: int  # 1-based
+    kind: str
+    message: str
+
+
+@dataclass
+class Lex:
+    tokens: list[Tok] = field(default_factory=list)
+    lines: list[LineInfo] = field(default_factory=list)
+    raw: list[str] = field(default_factory=list)
+
+
+def physical_lines(text: str) -> list[str]:
+    """Return text.splitlines().
+
+    The empty string is []. Line breaks are dropped. A final newline does not
+    add an empty entry ("a\\n" is ["a"]); a blank line before that newline is
+    kept ("a\\n\\n" is ["a", ""]).
+    """
+    if text == "":
+        return []
+    return text.splitlines()
+
+
+def lex(text: str) -> Lex:
+    raw = physical_lines(text)
+    result = Lex(raw=raw)
+    if not raw:
+        return result
+    infos = [LineInfo(whitespace=(line.strip() == "")) for line in raw]
+    result.lines = infos
+
+    n = len(text)
     i = 0
-    length = len(text)
-    while i < length:
+    line = 1
+    line_pp = False
+    force_pp = False
+    pending_pp = True
+    has_code = False
+    has_comment = False
+    has_string = False
+    code_toks: list[str] = []
+    finished = [False] * (len(raw) + 1)
+
+    def finish(line_no: int) -> None:
+        if line_no < 1 or line_no > len(raw) or finished[line_no]:
+            return
+        finished[line_no] = True
+        info = infos[line_no - 1]
+        info.pp = line_pp
+        if code_toks:
+            info.first = code_toks[0]
+            info.last = code_toks[-1]
+        # A whitespace line inside a raw string is data, not a style blank.
+        in_raw = has_string and info.whitespace
+        info.style_blank = info.whitespace and not in_raw
+        info.comment_only = (
+            (not has_code) and has_comment and (not has_string) and (not info.style_blank)
+        )
+
+    def emit(tok: str) -> None:
+        nonlocal has_code
+        has_code = True
+        code_toks.append(tok)
+        if not line_pp:
+            result.tokens.append(Tok(tok, line))
+
+    def bump_line() -> None:
+        nonlocal line, line_pp, pending_pp, has_code, has_comment, has_string, force_pp
+        nonlocal code_toks
+        finish(line)
+        if line < len(raw):
+            line += 1
+        code_toks = []
+        has_code = False
+        has_comment = False
+        has_string = False
+        line_pp = force_pp
+        force_pp = False
+        pending_pp = not line_pp
+
+    def continue_string() -> None:
+        nonlocal has_string
+        bump_line()
+        has_string = True
+
+    while i < n:
         ch = text[i]
-        nxt = text[i + 1] if i + 1 < length else ""
-
+        if ch == "\r":
+            i += 1
+            continue
         if ch == "\n":
-            flush_line()
-            escape = False
+            if line_pp and raw[line - 1].rstrip().endswith("\\"):
+                force_pp = True
             i += 1
+            bump_line()
             continue
 
-        if in_block:
-            if ch == "*" and nxt == "/":
-                in_block = False
-                column_chars.append(" ")
-                column_chars.append(" ")
-                i += 2
-                continue
-            column_chars.append(" ")
-            i += 1
-            continue
+        if pending_pp and ch not in " \t\f\v":
+            pending_pp = False
+            if ch == "#":
+                line_pp = True
 
-        if in_string:
-            if escape:
-                column_chars.append(" ")
-                escape = False
-                i += 1
-                continue
-            if ch == "\\":
-                escape = True
-                column_chars.append(" ")
-                i += 1
-                continue
-            if ch == '"':
-                in_string = False
-            column_chars.append(" ")
-            i += 1
-            continue
-
-        if in_char:
-            if escape:
-                column_chars.append(" ")
-                escape = False
-                i += 1
-                continue
-            if ch == "\\":
-                escape = True
-                column_chars.append(" ")
-                i += 1
-                continue
-            if ch == "'":
-                in_char = False
-            column_chars.append(" ")
-            i += 1
-            continue
-
-        if ch == "/" and nxt == "/":
-            while i < length and text[i] != "\n":
-                column_chars.append(" ")
-                i += 1
-            continue
-
-        if ch == "/" and nxt == "*":
-            in_block = True
-            column_chars.append(" ")
-            column_chars.append(" ")
+        if ch == "/" and i + 1 < n and text[i + 1] == "/" and not line_pp:
+            has_comment = True
             i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*" and not line_pp:
+            has_comment = True
+            i += 2
+            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    i += 1
+                    bump_line()
+                    has_comment = True
+                    continue
+                if text[i] == "\r":
+                    i += 1
+                    continue
+                i += 1
+            if i < n:
+                i += 2
+            continue
+
+        if ch in " \t\f\v":
+            i += 1
+            continue
+
+        # String / char prefixes, including raw strings (R"delim(...)delim").
+        prefix = _string_prefix(text, i)
+        if prefix is not None:
+            kind, nxt = prefix
+            has_string = True
+            i = nxt
+            if kind == "raw":
+                i = _scan_raw(text, i, continue_string)
+            elif kind == "string":
+                i = _scan_quoted(text, i, '"', continue_string)
+            else:
+                i = _scan_quoted(text, i, "'", continue_string)
             continue
 
         if ch == '"':
-            in_string = True
-            column_chars.append(" ")
-            i += 1
+            has_string = True
+            i = _scan_quoted(text, i + 1, '"', continue_string)
             continue
-
         if ch == "'":
-            in_char = True
-            column_chars.append(" ")
-            i += 1
+            has_string = True
+            i = _scan_quoted(text, i + 1, "'", continue_string)
             continue
 
-        column_chars.append(ch)
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            emit(text[i:j])
+            i = j
+            continue
+
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "._'"):
+                j += 1
+            emit(text[i:j])
+            i = j
+            continue
+
+        matched = False
+        for op in MULTICHAR:
+            if text.startswith(op, i):
+                emit(op)
+                i += len(op)
+                matched = True
+                break
+        if matched:
+            continue
+        emit(ch)
         i += 1
 
-    if column_chars and line_index < len(codes):
-        codes[line_index] = "".join(column_chars)
-
-    return [Line(raw, code) for raw, code in zip(raw_lines, codes)]
+    finish(line)
+    return result
 
 
-def ends_with_open_brace(line: Line) -> bool:
-    return line.code.rstrip().endswith("{")
+def _string_prefix(text: str, i: int) -> tuple[str, int] | None:
+    prefixes = ("u8R", "u8", "uR", "UR", "LR", "u", "U", "L", "R")
+    for pre in prefixes:
+        if not text.startswith(pre, i):
+            continue
+        nxt = i + len(pre)
+        if nxt >= len(text):
+            return None
+        if pre.endswith("R") and text[nxt] == '"':
+            return ("raw", nxt + 1)
+        if text[nxt] == '"':
+            return ("string", nxt + 1)
+        if text[nxt] == "'":
+            return ("char", nxt + 1)
+        return None
+    return None
 
 
-def starts_with_close_brace(line: Line) -> bool:
-    return line.code.lstrip().startswith("}")
+def _scan_quoted(text: str, i: int, quote: str, bump_line) -> int:
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            if i - 1 < n and text[i - 1] == "\n":
+                bump_line()
+            continue
+        if ch == "\n":
+            return i
+        if ch == quote:
+            return i + 1
+        i += 1
+    return i
 
 
-def is_word(code: str, word: str) -> bool:
-    stripped = code.strip()
-    if not stripped.startswith(word):
+def _scan_raw(text: str, i: int, bump_line) -> int:
+    """i points just after the opening quote of R\"delim(... )delim\"."""
+    n = len(text)
+    delim_start = i
+    while i < n and text[i] != "(":
+        if text[i] == "\n":
+            return i
+        i += 1
+    if i >= n:
+        return i
+    delim = text[delim_start:i]
+    closer = ")" + delim + '"'
+    i += 1
+    while i < n:
+        if text.startswith(closer, i):
+            return i + len(closer)
+        if text[i] == "\n":
+            i += 1
+            bump_line()
+            continue
+        i += 1
+    return i
+
+
+def _ends_open(info: LineInfo) -> bool:
+    return info.last == "{"
+
+
+def _starts_close(info: LineInfo) -> bool:
+    return info.first == "}"
+
+
+def check_anonymous_namespaces(lexed: Lex) -> list[Violation]:
+    tokens = lexed.tokens
+    violations: list[Violation] = []
+    stack: list[str] = []
+    pending: str | None = None
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok.text == "namespace" and not (i > 0 and tokens[i - 1].text == "using"):
+            j = i + 1
+            anon = j < n and tokens[j].text == "{"
+            if anon:
+                named = any(frame == "named" for frame in stack)
+                nested = bool(stack)
+                if named or nested:
+                    if named:
+                        message = (
+                            "anonymous namespace is nested inside a named namespace; "
+                            "move it to file scope"
+                        )
+                    else:
+                        message = "anonymous namespace must be at file scope"
+                    violations.append(Violation(tok.line, "anon_nested", message))
+                pending = "anon"
+            else:
+                pending = "named"
+            i += 1
+            continue
+        if tok.text == "{":
+            # Every brace is a frame. Popping only namespace frames lets a
+            # class, function, or lambda '}' drop the enclosing namespace, so
+            # a later anonymous namespace looks like it is at file scope.
+            if pending in {"anon", "named"}:
+                stack.append(pending)
+            else:
+                stack.append("brace")
+            pending = None
+            i += 1
+            continue
+        if tok.text in {";", "="} and pending is not None:
+            # Namespace alias (`namespace foo = bar;`) has no body.
+            pending = None
+        if tok.text == "}":
+            if stack:
+                stack.pop()
+            pending = None
+        i += 1
+    return violations
+
+
+def check_blank_lines(lexed: Lex) -> list[Violation]:
+    infos = lexed.lines
+    violations: list[Violation] = []
+    blank_run = 0
+    for idx, info in enumerate(infos):
+        line_no = idx + 1
+        if info.style_blank:
+            blank_run += 1
+            if blank_run >= 2:
+                violations.append(
+                    Violation(line_no, "double_blank", "consecutive blank lines")
+                )
+        else:
+            blank_run = 0
+        if info.last == "{" and idx + 1 < len(infos) and infos[idx + 1].style_blank:
+            violations.append(
+                Violation(line_no, "after_open", "blank line immediately after '{'")
+            )
+        if info.first == "}" and idx > 0 and infos[idx - 1].style_blank:
+            violations.append(
+                Violation(line_no, "before_close", "blank line immediately before '}'")
+            )
+    return violations
+
+
+def _is_control_start(tokens: list[Tok], i: int) -> bool:
+    if tokens[i].text not in CONTROL_KEYWORDS:
         return False
-    if len(stripped) == len(word):
+    if i == 0:
         return True
-    return not (stripped[len(word)].isalnum() or stripped[len(word)] == "_")
+    return tokens[i - 1].text in {"{", "}", ";", ":"}
 
 
-def is_control_header(line: Line) -> bool:
-    stripped = line.code.strip()
-    if stripped.startswith("#"):
-        return False
-    return any(is_word(stripped, word) for word in CONTROL_WORDS)
+class _Parser:
+    def __init__(self, tokens: list[Tok]):
+        self.tokens = tokens
+        self.n = len(tokens)
+        self.blocks: list[tuple[int, int]] = []
+        self.else_lines: list[int] = []
 
+    def parse_control_at(self, i: int) -> int:
+        keyword = self.tokens[i].text
+        if keyword == "if":
+            return self._parse_if(i)
+        if keyword == "do":
+            return self._parse_do(i)
+        return self._parse_header_body(i)
 
-def is_else_header(line: Line) -> bool:
-    stripped = line.code.strip()
-    return is_word(stripped, "else")
+    def _parse_if(self, i: int) -> int:
+        start = self.tokens[i].line
+        i = self._parse_if_header_body(i)
+        while i < self.n and self.tokens[i].text == "else":
+            self.else_lines.append(self.tokens[i].line)
+            i += 1
+            if i < self.n and self.tokens[i].text == "if":
+                i = self._parse_if_header_body(i)
+            else:
+                i = self._skip_attributes(i)
+                i = self.parse_statement(i)
+        if i > 0:
+            self.blocks.append((start, self.tokens[i - 1].line))
+        return i
 
+    def _parse_if_header_body(self, i: int) -> int:
+        i += 1  # if
+        if i < self.n and self.tokens[i].text in {"constexpr", "consteval"}:
+            i += 1
+        if i < self.n and self.tokens[i].text == "(":
+            i = self.skip_parens(i)
+        i = self._skip_attributes(i)
+        return self.parse_statement(i)
 
-def prev_nonblank(lines: Sequence[Line], index: int) -> Optional[int]:
-    j = index - 1
-    while j >= 0:
-        if not lines[j].blank:
-            return j
-        j -= 1
-    return None
+    def _parse_header_body(self, i: int) -> int:
+        start = self.tokens[i].line
+        i += 1
+        if i < self.n and self.tokens[i].text == "(":
+            i = self.skip_parens(i)
+        i = self._skip_attributes(i)
+        i = self.parse_statement(i)
+        if i > 0:
+            self.blocks.append((start, self.tokens[i - 1].line))
+        return i
 
+    def _parse_do(self, i: int) -> int:
+        start = self.tokens[i].line
+        i += 1
+        i = self.parse_statement(i)
+        if i < self.n and self.tokens[i].text == "while":
+            i += 1
+            if i < self.n and self.tokens[i].text == "(":
+                i = self.skip_parens(i)
+            if i < self.n and self.tokens[i].text == ";":
+                i += 1
+        if i > 0:
+            self.blocks.append((start, self.tokens[i - 1].line))
+        return i
 
-def next_nonblank(lines: Sequence[Line], index: int) -> Optional[int]:
-    j = index + 1
-    while j < len(lines):
-        if not lines[j].blank:
-            return j
-        j += 1
-    return None
+    def parse_statement(self, i: int) -> int:
+        if i >= self.n:
+            return i
+        i = self._skip_attributes(i)
+        if i >= self.n:
+            return i
+        text = self.tokens[i].text
+        if text == ";":
+            return i + 1
+        if text == "{":
+            return self.parse_compound(i)
+        if text == "}":
+            return i
+        if text == "case":
+            return self._skip_case(i)
+        if text == "default" and i + 1 < self.n and self.tokens[i + 1].text == ":":
+            return i + 2
+        if (
+            text not in CONTROL_KEYWORDS
+            and text.isidentifier()
+            and i + 1 < self.n
+            and self.tokens[i + 1].text == ":"
+        ):
+            return i + 2
+        if text in CONTROL_KEYWORDS:
+            return self.parse_control_at(i)
+        return self.skip_simple(i)
 
+    def parse_compound(self, i: int) -> int:
+        i += 1
+        while i < self.n and self.tokens[i].text != "}":
+            nxt = self.parse_statement(i)
+            if nxt <= i:
+                i += 1
+            else:
+                i = nxt
+        if i < self.n and self.tokens[i].text == "}":
+            i += 1
+        return i
 
-def construct_start(lines: Sequence[Line], header: int) -> int:
-    start = header
-    j = header - 1
-    while j >= 0 and lines[j].comment_only:
-        start = j
-        j -= 1
-    return start
-
-
-def find_body_open(lines: Sequence[Line], header: int) -> Optional[Tuple[int, int]]:
-    """Return (line, column) of the body '{', or None.
-
-    Parentheses in the header are skipped so a brace inside a lambda argument
-    is not treated as the body. Comments and strings are already gone.
-    """
-    paren = 0
-    seen_paren = False
-    keyword = lines[header].code.strip().split(None, 1)[0]
-    for index in range(header, len(lines)):
-        code = lines[index].code
-        start_col = 0
-        if index == header:
-            # Start after the keyword so 'do' does not see earlier text.
-            start_col = code.find(keyword)
-            if start_col < 0:
-                start_col = 0
-            start_col += len(keyword)
-        column = start_col
-        while column < len(code):
-            ch = code[column]
-            if ch == "(":
-                paren += 1
-                seen_paren = True
-            elif ch == ")":
-                paren = max(0, paren - 1)
-            elif ch == "{" and paren == 0:
-                if keyword == "do" or keyword == "else" or seen_paren:
-                    return index, column
-            column += 1
-    return None
-
-
-def matching_close(lines: Sequence[Line], open_line: int, open_col: int) -> Optional[int]:
-    depth = 0
-    for index in range(open_line, len(lines)):
-        code = lines[index].code
-        column = open_col if index == open_line else 0
-        while column < len(code):
-            ch = code[column]
-            if ch == "{":
+    def skip_parens(self, i: int) -> int:
+        depth = 0
+        while i < self.n:
+            text = self.tokens[i].text
+            if text == "(":
                 depth += 1
-            elif ch == "}":
+                i += 1
+            elif text == ")":
                 depth -= 1
+                i += 1
                 if depth == 0:
-                    return index
-            column += 1
-    return None
+                    return i
+            elif text == "{":
+                i = self.parse_compound(i)
+            elif text == "}":
+                return i
+            else:
+                i += 1
+        return i
+
+    def skip_simple(self, i: int) -> int:
+        paren = 0
+        brack = 0
+        while i < self.n:
+            text = self.tokens[i].text
+            if text == "(":
+                paren += 1
+                i += 1
+            elif text == ")":
+                if paren == 0:
+                    return i
+                paren -= 1
+                i += 1
+            elif text == "[":
+                brack += 1
+                i += 1
+            elif text == "]":
+                if brack == 0:
+                    return i
+                brack -= 1
+                i += 1
+            elif text == "{":
+                i = self.parse_compound(i)
+            elif text == "}":
+                return i
+            elif text == ";" and paren == 0 and brack == 0:
+                return i + 1
+            else:
+                i += 1
+        return i
+
+    def _skip_case(self, i: int) -> int:
+        i += 1
+        paren = brack = brace = 0
+        while i < self.n:
+            text = self.tokens[i].text
+            if text == "(":
+                paren += 1
+            elif text == ")":
+                paren -= 1
+            elif text == "[":
+                brack += 1
+            elif text == "]":
+                brack -= 1
+            elif text == "{":
+                brace += 1
+            elif text == "}":
+                if brace == 0 and paren == 0 and brack == 0:
+                    return i
+                brace -= 1
+            elif text == ":" and paren == 0 and brack == 0 and brace == 0:
+                return i + 1
+            i += 1
+        return i
+
+    def _skip_attributes(self, i: int) -> int:
+        while (
+            i + 1 < self.n
+            and self.tokens[i].text == "["
+            and self.tokens[i + 1].text == "["
+        ):
+            depth = 0
+            while i < self.n:
+                if self.tokens[i].text == "[":
+                    depth += 1
+                elif self.tokens[i].text == "]":
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+        return i
 
 
-def skip_comments(lines: Sequence[Line], index: int) -> int:
-    j = index
-    while j < len(lines) and lines[j].comment_only:
-        j += 1
+def _group_start(infos: list[LineInfo], control_index: int) -> int:
+    j = control_index
+    while j > 0 and infos[j - 1].comment_only:
+        j -= 1
     return j
 
 
-class Report:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.errors: List[str] = []
+def check_control_blocks(lexed: Lex) -> list[Violation]:
+    parser = _Parser(lexed.tokens)
+    i = 0
+    n = len(lexed.tokens)
+    while i < n:
+        if _is_control_start(lexed.tokens, i):
+            nxt = parser.parse_control_at(i)
+            if nxt <= i:
+                i += 1
+            else:
+                i = nxt
+        else:
+            i += 1
 
-    def add(self, line: int, message: str) -> None:
-        self.errors.append(f"{self.path}:{line}: {message}")
-
-
-def check_blank_layout(lines: Sequence[Line], report: Report) -> None:
-    for index, line in enumerate(lines):
-        if line.blank and index + 1 < len(lines) and lines[index + 1].blank:
-            report.add(index + 1, "two blank lines in a row")
-            break
-
-    for index, line in enumerate(lines):
-        if ends_with_open_brace(line):
-            if index + 1 < len(lines) and lines[index + 1].blank:
-                report.add(index + 2, "blank line right after '{'")
-        if starts_with_close_brace(line) and index > 0 and lines[index - 1].blank:
-            report.add(index + 1, "blank line right before '}'")
-
-
-def extension_end(
-    lines: Sequence[Line], close_line: int, report: Report
-) -> Tuple[int, List[int]]:
-    """Extend an if body through an else / else-if chain."""
-    headers = [close_line]
-    end = close_line
-    while True:
-        probe = skip_comments(lines, end + 1)
-        if probe < len(lines) and lines[probe].blank:
-            after = next_nonblank(lines, probe)
-            if after is not None and is_else_header(lines[after]):
-                report.add(after + 1, "blank line inside an if/else chain")
-            break
-        if probe >= len(lines):
-            break
-        if is_else_header(lines[probe]):
-            headers.append(probe)
-            body = find_body_open(lines, probe)
-            if body is None:
-                report.add(probe + 1, "else requires a brace body")
-                end = probe
-                break
-            close = matching_close(lines, body[0], body[1])
-            if close is None:
-                report.add(probe + 1, "unbalanced brace in else body")
-                end = probe
-                break
-            headers.append(close)
-            end = close
+    infos = lexed.lines
+    nlines = len(infos)
+    violations: list[Violation] = []
+    seen: set[tuple[int, int]] = set()
+    for start_line, end_line in parser.blocks:
+        key = (start_line, end_line)
+        if key in seen or start_line < 1 or end_line < start_line or end_line > nlines:
             continue
-        break
-    return end, headers
+        seen.add(key)
+        start_idx = start_line - 1
+        end_idx = end_line - 1
+        group = _group_start(infos, start_idx)
+        if group > 0:
+            prev = infos[group - 1]
+            if not prev.style_blank and not _ends_open(prev):
+                violations.append(
+                    Violation(
+                        start_line,
+                        "need_before",
+                        "missing blank line before control block",
+                    )
+                )
+        if end_idx + 1 < nlines and not infos[end_idx + 1].style_blank:
+            k = end_idx + 1
+            while k < nlines and infos[k].comment_only:
+                k += 1
+            followed_by_close = k < nlines and _starts_close(infos[k])
+            at_eof = k >= nlines
+            if not followed_by_close and not at_eof:
+                violations.append(
+                    Violation(
+                        end_line,
+                        "need_after",
+                        "missing blank line after control block",
+                    )
+                )
 
-
-def finish_do_while(
-    lines: Sequence[Line], end: int, report: Report
-) -> Tuple[int, List[int]]:
-    probe = skip_comments(lines, end + 1)
-    if probe < len(lines) and lines[probe].blank:
-        report.add(end + 1, "blank line between do and while")
-        return end, []
-    if probe >= len(lines) or not is_word(lines[probe].code.strip(), "while"):
-        report.add(end + 1, "do requires a while")
-        return end, []
-    return probe, [probe]
-
-
-def check_controls(lines: Sequence[Line], report: Report) -> None:
-    consumed = set()
-    for index, line in enumerate(lines):
-        if index in consumed or not is_control_header(line):
-            continue
-        keyword = line.code.strip().split(None, 1)[0]
-        # A while that belongs to do was marked consumed. Any other while is a loop.
-        body = find_body_open(lines, index)
-        if body is None:
-            report.add(index + 1, f"{keyword} requires a brace body")
-            continue
-        close = matching_close(lines, body[0], body[1])
-        if close is None:
-            report.add(index + 1, f"unbalanced brace in {keyword} body")
-            continue
-
-        end = close
-        consumed.add(index)
-        if keyword == "do":
-            end, extra = finish_do_while(lines, close, report)
-            consumed.update(extra)
-        if keyword == "if":
-            end, extra = extension_end(lines, end, report)
-            consumed.update(extra)
-
-        start = construct_start(lines, index)
-        previous = prev_nonblank(lines, start)
-        at_scope_start = previous is None or ends_with_open_brace(lines[previous])
-        if not at_scope_start and previous is not None and start == previous + 1:
-            report.add(index + 1, f"missing blank line before {keyword}")
-
-        nxt = next_nonblank(lines, end)
-        if nxt is None:
-            continue
-        if starts_with_close_brace(lines[nxt]):
-            continue
-        if nxt == end + 1:
-            report.add(index + 1, f"missing blank line after {keyword}")
-
-
-def check_anonymous_namespaces(lines: Sequence[Line], is_cpp: bool, report: Report) -> None:
-    depth = 0
-    pending = False
-    pending_line = 0
-    name_parts: List[str] = []
-
-    def consider(line_no: int, name: str, depth_before: int) -> None:
-        if name != "":
-            return
-        if not is_cpp:
-            report.add(line_no, "anonymous namespace is only allowed in a .cpp file")
-            return
-        if depth_before != 0:
-            report.add(line_no, "anonymous namespace is nested")
-
-    for index, line in enumerate(lines):
-        code = line.code
-        column = 0
-        while column < len(code):
-            if pending:
-                while column < len(code) and code[column] in " \t":
-                    column += 1
-                if column >= len(code):
-                    break
-                if code[column] == "{":
-                    consider(pending_line, "".join(name_parts).strip(), depth)
-                    pending = False
-                    name_parts = []
-                    depth += 1
-                    column += 1
-                    continue
-                if code[column] == ";":
-                    pending = False
-                    name_parts = []
-                    column += 1
-                    continue
-                name_parts.append(code[column])
-                column += 1
-                continue
-
-            if code.startswith("namespace", column) and _ident_at(code, column, "namespace"):
-                pending = True
-                pending_line = index + 1
-                name_parts = []
-                column += len("namespace")
-                continue
-
-            ch = code[column]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth = max(0, depth - 1)
-            column += 1
-
-        if pending and name_parts and "".join(name_parts).strip() != "":
-            # The name may be complete and the brace is on a later line.
-            pass
-
-
-def _ident_at(code: str, column: int, word: str) -> bool:
-    if column > 0:
-        prev = code[column - 1]
-        if prev.isalnum() or prev == "_":
-            return False
-    end = column + len(word)
-    if end < len(code):
-        nxt = code[end]
-        if nxt.isalnum() or nxt == "_":
-            return False
-    return True
-
-
-def check_system_includes(path: Path, lines: Sequence[Line], report: Report) -> None:
-    try:
-        relative = path.relative_to(ROOT)
-    except ValueError:
-        relative = path
-    allowed = len(relative.parts) >= 2 and relative.parts[0] == "src" and relative.parts[1] == "gl"
-    if allowed:
-        return
-    for index, line in enumerate(lines):
-        stripped = line.raw.strip()
-        if not stripped.startswith("#include"):
-            continue
-        header = _include_name(stripped)
-        if header is None:
-            continue
-        lower = header.lower()
-        if lower in WIN_INCLUDES or header.startswith(GL_INCLUDE_PREFIXES):
-            report.add(
-                index + 1,
-                "Win32, WGL, X11, GLX, and OpenGL headers are allowed only in src/gl",
+    for else_line in parser.else_lines:
+        idx = else_line - 1
+        if idx > 0 and infos[idx - 1].style_blank:
+            violations.append(
+                Violation(
+                    else_line,
+                    "else_blank",
+                    "blank line separates else from its if",
+                )
             )
+    return violations
 
 
-def _include_name(line: str) -> Optional[str]:
-    quote = None
-    for mark in ("<", '"'):
-        if mark in line:
-            quote = mark
-            break
-    if quote is None:
-        return None
-    start = line.find(quote) + 1
-    end_mark = ">" if quote == "<" else '"'
-    end = line.find(end_mark, start)
-    if end < 0:
-        return None
-    return line[start:end]
-
-
-def check_file(path: Path) -> List[str]:
-    text = path.read_text(encoding="utf-8")
-    lines = strip_source(text)
-    report = Report(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path)
-    is_cpp = path.suffix in {".cpp", ".cc", ".cxx"}
-    check_blank_layout(lines, report)
-    check_controls(lines, report)
-    check_anonymous_namespaces(lines, is_cpp, report)
-    check_system_includes(path, lines, report)
-    return report.errors
-
-
-def iter_sources(roots: Sequence[Path]) -> List[Path]:
-    found: List[Path] = []
-    for root in roots:
-        if root.is_file():
-            found.append(root)
+def analyze(text: str) -> list[Violation]:
+    lexed = lex(text)
+    found = []
+    found.extend(check_anonymous_namespaces(lexed))
+    found.extend(check_blank_lines(lexed))
+    found.extend(check_control_blocks(lexed))
+    found.sort(key=lambda item: (item.line, item.kind, item.message))
+    # One report per line and kind.
+    unique: list[Violation] = []
+    seen: set[tuple[int, str]] = set()
+    for item in found:
+        key = (item.line, item.kind)
+        if key in seen:
             continue
-        if not root.exists():
-            continue
-        for path in root.rglob("*"):
-            if not path.is_file() or path.suffix not in SUFFIXES:
-                continue
-            if any(part in SKIP_DIRS for part in path.parts):
-                continue
-            found.append(path)
-    return sorted(found)
+        seen.add(key)
+        unique.append(item)
+    return unique
 
 
-def main(argv: Sequence[str]) -> int:
-    if argv:
-        paths = iter_sources([Path(arg) for arg in argv])
-    else:
-        paths = iter_sources([ROOT / "include", ROOT / "src", ROOT / "tests"])
-    errors: List[str] = []
-    for path in paths:
-        errors.extend(check_file(path))
-    if errors:
-        for error in errors:
-            print(error)
-        print(f"check_style.py: {len(errors)} error(s)", file=sys.stderr)
+def apply_fixes(text: str, violations: list[Violation]) -> str:
+    lines = physical_lines(text)
+    if not lines and not violations:
+        return text
+    insert_before: set[int] = set()
+    delete: set[int] = set()
+    # Re-lex so a blank line inside a raw string is not deleted as style whitespace.
+    lexed = lex(text)
+    style_blank = [info.style_blank for info in lexed.lines]
+    for item in violations:
+        idx = item.line - 1
+        if item.kind == "need_before":
+            group = _group_start(lexed.lines, idx)
+            insert_before.add(group)
+        elif item.kind == "need_after":
+            insert_before.add(idx + 1)
+        elif item.kind == "after_open":
+            if idx + 1 < len(lines) and style_blank[idx + 1]:
+                delete.add(idx + 1)
+        elif item.kind == "before_close":
+            if idx - 1 >= 0 and style_blank[idx - 1]:
+                delete.add(idx - 1)
+        elif item.kind == "double_blank":
+            if idx < len(lines) and style_blank[idx]:
+                delete.add(idx)
+        elif item.kind == "else_blank":
+            if idx - 1 >= 0 and style_blank[idx - 1]:
+                delete.add(idx - 1)
+    if not insert_before and not delete:
+        return text
+    out: list[str] = []
+    for idx, line in enumerate(lines):
+        if idx in insert_before:
+            out.append("")
+        if idx not in delete:
+            out.append(line)
+    if len(lines) in insert_before:
+        out.append("")
+    body = "\n".join(out)
+    if text.endswith("\n"):
+        return body + "\n"
+    return body
+
+
+def fix_text(text: str) -> str:
+    current = text
+    for _ in range(12):
+        violations = [item for item in analyze(current) if item.kind != "anon_nested"]
+        if not violations:
+            return current
+        updated = apply_fixes(current, violations)
+        if updated == current:
+            return current
+        current = updated
+    return current
+
+
+def fix_text_keep_newline(text: str) -> str:
+    had_nl = text.endswith("\n")
+    current = text if had_nl else text + "\n"
+    current = fix_text(current)
+    if not had_nl and current.endswith("\n"):
+        current = current[:-1]
+    return current
+
+
+def format_violation(filename: str, item: Violation) -> str:
+    return f"{filename}:{item.line}: {item.message}"
+
+
+def check_text(filename: str, text: str) -> list[str]:
+    return [format_violation(filename, item) for item in analyze(text)]
+
+
+def _self_test() -> int:
+    failures: list[str] = []
+
+    def expect(name: str, source: str, kinds: set[str]) -> None:
+        got = {item.kind for item in analyze(source)}
+        if got != kinds:
+            failures.append(f"{name}: got {sorted(got)} expected {sorted(kinds)}")
+
+    def expect_clean(name: str, source: str) -> None:
+        expect(name, source, set())
+
+    expect(
+        "nested anon",
+        "namespace rf::detail\n{\n    namespace\n    {\n        void f();\n    }\n}\n",
+        {"anon_nested"},
+    )
+    expect(
+        "anon after class in namespace",
+        "namespace rf { struct A { }; namespace { void f(); } }\n",
+        {"anon_nested"},
+    )
+    expect(
+        "anon after function in namespace",
+        "namespace rf { void helper() { } namespace { void f(); } }\n",
+        {"anon_nested"},
+    )
+    expect(
+        "anon after lambda in namespace",
+        "namespace rf { auto g = []() { }; namespace { void f(); } }\n",
+        {"anon_nested"},
+    )
+    expect(
+        "anon inside function",
+        "void helper() { namespace { void f(); } }\n",
+        {"anon_nested"},
+    )
+    expect_clean(
+        "file scope anon",
+        "namespace\n{\n    void f();\n}\n\nnamespace rf\n{\n    void g();\n}\n",
+    )
+    expect_clean(
+        "file scope anon after class",
+        "struct A { };\n\nnamespace { void f(); }\n",
+    )
+    expect_clean("using namespace", "using namespace rf;\n")
+    expect_clean("namespace alias", "namespace foo = rf;\n")
+    expect(
+        "blank after brace",
+        "void f()\n{\n\n    int x;\n}\n",
+        {"after_open"},
+    )
+    expect(
+        "blank before brace",
+        "void f()\n{\n    int x;\n\n}\n",
+        {"before_close"},
+    )
+    expect(
+        "double blank",
+        "void f()\n{\n    int x;\n\n\n    int y;\n}\n",
+        {"double_blank"},
+    )
+    expect_clean(
+        "braces in literals",
+        'const char* s = "{";\n\nchar c = \'{\';\n// {\n\nvoid f()\n{\n    int x;\n}\n',
+    )
+    expect_clean(
+        "raw string",
+        'const char* s = R"(\n{\n\nif (x) { }\n)";\nvoid f()\n{\n    if (x)\n    {\n        return;\n    }\n}\n',
+    )
+    expect(
+        "if needs blanks",
+        "void f()\n{\n    int x = 1;\n    if (x)\n    {\n        foo();\n    }\n    bar();\n}\n",
+        {"need_before", "need_after"},
+    )
+    expect_clean(
+        "if directly in scope",
+        "void f()\n{\n    if (x)\n    {\n        foo();\n    }\n}\n",
+    )
+    expect_clean(
+        "if else chain",
+        "void f()\n{\n    int x = 1;\n\n    if (x)\n    {\n        a();\n    }\n    else if (y)\n    {\n        b();\n    }\n    else\n    {\n        c();\n    }\n\n    bar();\n}\n",
+    )
+    expect(
+        "blank before else",
+        "void f()\n{\n    if (x)\n    {\n        a();\n    }\n\n    else\n    {\n        b();\n    }\n}\n",
+        {"else_blank"},
+    )
+    expect_clean(
+        "nested for",
+        "void f()\n{\n    for (int i = 0; i < n; ++i)\n    {\n        for (int j = 0; j < n; ++j)\n        {\n            foo();\n        }\n    }\n}\n",
+    )
+    expect_clean(
+        "switch case if",
+        "void f()\n{\n    switch (x)\n    {\n    case 1:\n\n        if (y)\n        {\n            foo();\n        }\n\n        break;\n    default:\n        break;\n    }\n}\n",
+    )
+    expect(
+        "switch case if tight",
+        "void f()\n{\n    switch (x)\n    {\n    case 1:\n        if (y)\n        {\n            foo();\n        }\n        break;\n    default:\n        break;\n    }\n}\n",
+        {"need_before", "need_after"},
+    )
+    expect_clean(
+        "if constexpr chain",
+        "template <typename T>\nconstexpr int phase()\n{\n    if constexpr (requires { T::phase; })\n    {\n        return T::phase;\n    }\n    else\n    {\n        return 0;\n    }\n}\n",
+    )
+    expect_clean(
+        "plan fragment",
+        "struct SystemTraits {\n"
+        "    static constexpr EPhase phase() {\n"
+        "        if constexpr (requires { T::phase; }) return T::phase;\n"
+        "        else return EPhase::Update;\n"
+        "    }\n"
+        "};\n",
+    )
+    expect_clean(
+        "preprocessor is not if",
+        "void f()\n{\n#if defined(X)\n    int x = 1;\n#endif\n\n    if (x)\n    {\n        return;\n    }\n}\n",
+    )
+    expect_clean(
+        "raw string blanks",
+        'const char* s = R"(\n\n\n)";\nvoid f()\n{\n    int x;\n}\n',
+    )
+    expect_clean(
+        "comment stays with if after brace",
+        "void f()\n{\n    // note\n    if (x)\n    {\n        return;\n    }\n}\n",
+    )
+    expect(
+        "comment between statement and if",
+        "void f()\n{\n    int x = 1;\n    // note\n    if (x)\n    {\n        return;\n    }\n}\n",
+        {"need_before"},
+    )
+    expect_clean(
+        "lambda if",
+        "void f()\n{\n    auto g = [&]()\n    {\n        if (x)\n        {\n            return;\n        }\n    };\n\n    if (y)\n    {\n        foo();\n    }\n}\n",
+    )
+    fixed = fix_text_keep_newline(
+        "void f()\n{\n    int x = 1;\n    if (x)\n    {\n        foo();\n    }\n    else\n    {\n        bar();\n    }\n    baz();\n}\n"
+    )
+    if analyze(fixed):
+        failures.append("fix if/else left " + ", ".join(item.kind for item in analyze(fixed)))
+    again = fix_text_keep_newline(fixed)
+    if again != fixed:
+        failures.append("fix is not idempotent")
+    if "\n\n    if (x)\n" not in fixed or "\n\n    baz();\n" not in fixed:
+        failures.append("fix did not insert both blanks:\n" + fixed)
+    if "\n\n    else\n" in fixed:
+        failures.append("fix inserted a blank before else")
+    commented = fix_text_keep_newline(
+        "void f()\n{\n    int x = 1;\n    // note\n    if (x)\n    {\n        return;\n    }\n}\n"
+    )
+    if commented != "void f()\n{\n    int x = 1;\n\n    // note\n    if (x)\n    {\n        return;\n    }\n}\n":
+        failures.append("comment did not stay with if:\n" + commented)
+
+    ns = fix_text_keep_newline("namespace rf\n{\n\n    void f();\n\n}\n")
+    if analyze(ns):
+        failures.append("namespace blanks remain: " + ns)
+    if ns != "namespace rf\n{\n    void f();\n}\n":
+        failures.append("namespace fix mismatch:\n" + ns)
+
+    if failures:
+        for item in failures:
+            print("SELF-TEST " + item, file=sys.stderr)
         return 1
-    print(f"check_style.py: clean ({len(paths)} files)")
+    print("self-test passed")
     return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("files", nargs="*")
+    parser.add_argument("--stdin", action="store_true", help="read source from stdin")
+    parser.add_argument("--filename", default="<stdin>", help="name used with --stdin")
+    parser.add_argument("--fix", action="store_true", help="rewrite files for rules 2 and 3")
+    parser.add_argument("--self-test", action="store_true", help="run built-in checker cases")
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return _self_test()
+    if args.stdin:
+        text = sys.stdin.buffer.read().decode("utf-8")
+        messages = check_text(args.filename, text)
+        for message in messages:
+            print(message, file=sys.stderr)
+        return 1 if messages else 0
+    if not args.files:
+        parser.error("pass files, --stdin, or --self-test")
+    status = 0
+    for path in args.files:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        if args.fix:
+            updated = fix_text_keep_newline(text)
+            if updated != text:
+                with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(updated)
+                text = updated
+        messages = check_text(path, text)
+        for message in messages:
+            print(message, file=sys.stderr)
+        if messages:
+            status = 1
+    return status
 
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+
+

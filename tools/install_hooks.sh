@@ -5,6 +5,6 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-chmod +x tools/hooks/pre-commit
-git config core.hooksPath tools/hooks
-echo "pre-commit hook installed (core.hooksPath=tools/hooks)"
+chmod +x tools/githooks/pre-commit
+git config core.hooksPath tools/githooks
+echo "pre-commit hook installed (core.hooksPath=tools/githooks)"

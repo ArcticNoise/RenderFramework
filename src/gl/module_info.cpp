@@ -6,4 +6,4 @@ namespace rf::gl
     {
         return "Rendering.Backend.OpenGL";
     }
-}
+} // namespace rf::gl

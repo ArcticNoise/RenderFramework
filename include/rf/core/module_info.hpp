@@ -6,4 +6,4 @@ namespace rf::core
     {
         static const char* name();
     };
-}
+} // namespace rf::core

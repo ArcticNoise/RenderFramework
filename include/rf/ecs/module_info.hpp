@@ -6,4 +6,4 @@ namespace rf::ecs
     {
         static const char* name();
     };
-}
+} // namespace rf::ecs

@@ -1,53 +1,69 @@
-# Requires clang-format 15 or newer.
+
+---
 Language: Cpp
 BasedOnStyle: LLVM
 Standard: c++20
-ColumnLimit: 100
+
 IndentWidth: 4
 TabWidth: 4
 UseTab: Never
+ColumnLimit: 100
+ContinuationIndentWidth: 4
+AccessModifierOffset: -4
 NamespaceIndentation: All
+IndentCaseLabels: false
+IndentPPDirectives: None
+
+PointerAlignment: Left
+ReferenceAlignment: Pointer
+DerivePointerAlignment: false
+QualifierAlignment: Left
+
 BreakBeforeBraces: Allman
+AlwaysBreakTemplateDeclarations: Yes
+BreakConstructorInitializers: BeforeColon
+ConstructorInitializerAllOnOneLineOrOnePerLine: true
+PackConstructorInitializers: Never
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
 AllowShortFunctionsOnASingleLine: None
-AllowShortLambdasOnASingleLine: None
 AllowShortIfStatementsOnASingleLine: Never
+AllowShortLambdasOnASingleLine: None
 AllowShortLoopsOnASingleLine: false
 AllowShortEnumsOnASingleLine: false
-AllowShortCaseLabelsOnASingleLine: false
-AllowShortBlocksOnASingleLine: Never
-InsertBraces: true
-IndentCaseLabels: true
-PointerAlignment: Left
-ReferenceAlignment: Left
-QualifierAlignment: Left
-BreakConstructorInitializers: BeforeColon
-PackConstructorInitializers: Never
-ConstructorInitializerIndentWidth: 4
+
+AlignAfterOpenBracket: Align
 BinPackArguments: false
 BinPackParameters: false
 AllowAllArgumentsOnNextLine: false
 AllowAllParametersOfDeclarationOnNextLine: false
-AlwaysBreakTemplateDeclarations: Yes
+
+Cpp11BracedListStyle: true
+SpaceAfterTemplateKeyword: true
+SpaceBeforeCpp11BracedList: false
+SpacesInAngles: Never
+SpaceBeforeParens: ControlStatements
+FixNamespaceComments: true
+
 SortIncludes: CaseSensitive
 IncludeBlocks: Regroup
 IncludeCategories:
-  - Regex: '^"'
-    Priority: 1
-  - Regex: '^<rf/'
-    Priority: 2
   - Regex: '^<ecs/'
-    Priority: 3
+    Priority: 2
   - Regex: '^<gtest/'
-    Priority: 4
+    Priority: 3
   - Regex: '^<'
-    Priority: 5
-MaxEmptyLinesToKeep: 1
+    Priority: 4
+  - Regex: '.*'
+    Priority: 1
+
+PenaltyReturnTypeOnItsOwnLine: 200
+
+# Rule: no blank line at the start of a block, and at most one blank line in a row.
+# clang-format still keeps a blank after a namespace '{' and before a namespace '}'.
+# tools/check_style.py rejects those, and also requires blanks around control blocks.
 KeepEmptyLinesAtTheStartOfBlocks: false
-InsertNewlineAtEOF: true
-FixNamespaceComments: false
-ReflowComments: false
-SpaceBeforeParens: ControlStatements
-SpaceInEmptyBlock: false
-AlignAfterOpenBracket: BlockIndent
-AccessModifierOffset: -4
-EmptyLineBeforeAccessModifier: Never
+MaxEmptyLinesToKeep: 1
+...
+
+

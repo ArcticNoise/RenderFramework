@@ -6,4 +6,4 @@ namespace rf::core
     {
         return "Rendering.Core";
     }
-}
+} // namespace rf::core

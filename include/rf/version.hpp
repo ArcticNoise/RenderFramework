@@ -20,4 +20,4 @@ namespace rf
             return major == other.major && minor == other.minor && patch == other.patch;
         }
     };
-}
+} // namespace rf

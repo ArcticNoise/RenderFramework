@@ -6,4 +6,4 @@ namespace rf::ecs
     {
         return "Rendering.ECS";
     }
-}
+} // namespace rf::ecs

@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.24)
 
 project(RenderFramework VERSION 0.1.0 LANGUAGES CXX)
 
+if(PROJECT_IS_TOP_LEVEL AND EXISTS "${CMAKE_SOURCE_DIR}/.git")
+    execute_process(
+        COMMAND git config core.hooksPath tools/githooks
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    )
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -43,37 +50,28 @@ endforeach()
 target_link_libraries(Rendering.ECS PUBLIC Rendering.Core)
 target_link_libraries(Rendering.Backend.OpenGL PUBLIC Rendering.Core)
 
-# The submodule is private. Its CMake target name is confirmed when it is
-# checked out. Until then the skeleton links nothing from ECSFramework.
-set(RF_ECS_TARGET "" CACHE STRING "CMake target defined by third_party/ECSFramework")
+# Pin a739570b36535030a8b6eadec13f26767a5c1464. The alias is created by that
+# project's CMakeLists. A missing checkout still configures this skeleton.
 set(RF_ECS_FRAMEWORK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ECSFramework")
 if(EXISTS "${RF_ECS_FRAMEWORK_DIR}/CMakeLists.txt")
+    set(ECS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(ECS_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(ECS_BUILD_CODEGEN OFF CACHE BOOL "" FORCE)
+    set(ECS_BUILD_BENCH OFF CACHE BOOL "" FORCE)
     add_subdirectory("${RF_ECS_FRAMEWORK_DIR}" "${CMAKE_BINARY_DIR}/third_party/ECSFramework")
-    if(RF_ECS_TARGET STREQUAL "")
-        if(TARGET ECSFramework)
-            set(RF_ECS_TARGET ECSFramework)
-        elseif(TARGET ecs)
-            set(RF_ECS_TARGET ecs)
-        elseif(TARGET ecs_framework)
-            set(RF_ECS_TARGET ecs_framework)
-        else()
-            message(FATAL_ERROR
-                "third_party/ECSFramework did not define ECSFramework, ecs, or ecs_framework. "
-                "Set -DRF_ECS_TARGET=<target> and reconfigure.")
-        endif()
+    if(NOT TARGET ECSFramework::ECSFramework)
+        message(FATAL_ERROR "third_party/ECSFramework did not define ECSFramework::ECSFramework")
     endif()
-    if(NOT TARGET ${RF_ECS_TARGET})
-        message(FATAL_ERROR "RF_ECS_TARGET='${RF_ECS_TARGET}' is not a CMake target")
-    endif()
-    target_link_libraries(Rendering.ECS PUBLIC ${RF_ECS_TARGET})
+    target_link_libraries(Rendering.ECS PUBLIC ECSFramework::ECSFramework)
 else()
     message(STATUS
-        "ECSFramework is not checked out at third_party/ECSFramework. "
-        "Rendering.ECS links only Rendering.Core until the submodule pin is recorded.")
+        "ECSFramework is not checked out at third_party/ECSFramework "
+        "(gitlink a739570b36535030a8b6eadec13f26767a5c1464). "
+        "Rendering.ECS links only Rendering.Core until the checkout exists.")
 endif()
 
-include(CTest)
-if(BUILD_TESTING)
+option(RF_BUILD_TESTS "Build unit tests" ${PROJECT_IS_TOP_LEVEL})
+if(RF_BUILD_TESTS)
     cmake_policy(SET CMP0135 NEW)
     include(FetchContent)
     set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
@@ -100,5 +98,6 @@ if(BUILD_TESTING)
             target_compile_options(gtest_main PRIVATE -fno-exceptions -fno-rtti -w)
         endif()
     endif()
+    enable_testing()
     add_subdirectory(tests)
 endif()

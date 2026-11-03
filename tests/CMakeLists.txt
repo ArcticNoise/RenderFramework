@@ -1,7 +1,7 @@
 add_executable(rf_core_tests core/module_info_test.cpp)
 target_link_libraries(rf_core_tests PRIVATE Rendering.Core GTest::gtest_main rf_warnings)
 
-add_executable(rf_ecs_tests ecs/module_info_test.cpp)
+add_executable(rf_ecs_tests ecs/module_info_test.cpp ecs/late_system_test.cpp)
 target_link_libraries(rf_ecs_tests PRIVATE Rendering.ECS GTest::gtest_main rf_warnings)
 
 add_executable(rf_gl_tests gl/module_info_test.cpp)

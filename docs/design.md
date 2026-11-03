@@ -318,20 +318,14 @@ On success it copies each sprite into `sprites[i]` by assignment and sets `sprit
 
 `include/rf/core/command_stream.hpp`
 
+`DrawSpritesCommand::sort_key` is `SortKey` from `include/rf/core/sort_key.hpp`. `command_stream.hpp` includes that header.
+
 ```cpp
 enum class ECommandType : std::uint8_t
 {
     Clear = 1,
     SetCamera,
     DrawSprites,
-};
-
-struct SortKey
-{
-    std::uint64_t value;
-
-    constexpr bool operator==(const SortKey& other) const;
-    constexpr bool operator<(const SortKey& other) const;
 };
 
 struct DrawSpritesCommand
@@ -394,7 +388,36 @@ The command order is fixed, then sorted:
 
 ### Sort key
 
-One `uint64_t`, high bits first:
+`include/rf/core/sort_key.hpp`
+
+```cpp
+struct SortKey
+{
+    std::uint64_t value;
+
+    constexpr bool operator==(const SortKey& other) const;
+    constexpr bool operator<(const SortKey& other) const;
+};
+
+constexpr SortKey pack_sort_key(
+    std::uint8_t pass,
+    std::uint8_t layer,
+    std::uint16_t pipeline_index,
+    std::uint16_t material_index,
+    std::uint16_t sequence);
+
+constexpr void unpack_sort_key(
+    const SortKey& key,
+    std::uint8_t& pass,
+    std::uint8_t& layer,
+    std::uint16_t& pipeline_index,
+    std::uint16_t& material_index,
+    std::uint16_t& sequence);
+
+constexpr EStatus sort_pass(EBlendMode blend, std::uint8_t& pass);
+```
+
+One `uint64_t`, high bits first. `pack_sort_key` writes these fields and `unpack_sort_key` reads them back. Each argument is already the field width, so every value fits and pack does not fail. A packed key unpacks to the same five integers. A second pack of the same arguments writes the same bits.
 
 | Bits | Width | Field |
 | --- | --- | --- |
@@ -404,9 +427,49 @@ One `uint64_t`, high bits first:
 | 31..16 | 16 | material index |
 | 15..0 | 16 | sequence |
 
-The sequence is assigned after sprites are ordered by `(layer, material index, entity_index, entity_generation)`, within a single batch group it is the group's first sequence. It is unique per draw because each draw consumes a distinct sequence. 16 bits covers 65535 draws. A scene that would need more returns `EStatus::OutOfCapacity`.
+`operator==` is true when `value` is equal. `operator<` is true when `value` is less. Both are members. Unsigned comparison of `value` is the field order above, because the fields are packed from high bits to low. There is no default member initializer. Value-initialization stores `0`. `SortKey` is trivially copyable and trivially destructible. The functions do not allocate.
 
-Sprites themselves are ordered by a wider key before batching, so the draw sequence is a pure function of that order:
+`sort_pass` writes the pass byte for a blend mode. `Opaque` writes `0`. `Alpha` and `Premultiplied` both write `1`. Any other enumerator value is `InvalidArgument` and leaves `pass` unchanged.
+
+The low 16 bits are the sequence. Two batches consume two sequences, so those bits differ. The other fields of the two keys stay equal when the batches share a pass, a layer, a pipeline, and a material. The sequence is assigned after the sprite order below. Within one batch it is that batch's first sequence, and each draw consumes a distinct sequence. The field holds every `uint16_t` value, `0` through `65535`. `build_commands` returns `EStatus::OutOfCapacity` when a scene needs a sequence that does not fit in those 16 bits. `pack_sort_key` itself accepts every `uint16_t`.
+
+`include/rf/core/sprite_key.hpp`
+
+```cpp
+struct SpriteKey
+{
+    std::uint64_t hi;
+    std::uint64_t lo;
+
+    constexpr bool operator==(const SpriteKey& other) const;
+    constexpr bool operator<(const SpriteKey& other) const;
+};
+
+constexpr SpriteKey pack_sprite_key(
+    std::uint8_t pass,
+    std::uint8_t layer,
+    std::uint16_t pipeline_index,
+    std::uint32_t material_index,
+    std::uint32_t entity_index,
+    std::uint32_t entity_generation);
+
+constexpr void unpack_sprite_key(
+    const SpriteKey& key,
+    std::uint8_t& pass,
+    std::uint8_t& layer,
+    std::uint16_t& pipeline_index,
+    std::uint32_t& material_index,
+    std::uint32_t& entity_index,
+    std::uint32_t& entity_generation);
+
+constexpr EStatus sprite_key(
+    const SpriteInstance& sprite,
+    EBlendMode blend,
+    std::uint32_t pipeline_index,
+    SpriteKey& out);
+```
+
+Sprites are ordered by `SpriteKey::operator<` before batching. That comparison is `hi`, then `lo`, which is this field order:
 
 | Word | Field |
 | --- | --- |
@@ -417,9 +480,19 @@ Sprites themselves are ordered by a wider key before batching, so the draw seque
 | lo bits 63..32 | `entity_index` |
 | lo bits 31..0 | `entity_generation` |
 
-Equal keys are not expected. `std::stable_sort` still runs on `(hi, lo)`.
+`pack_sprite_key` writes those bits and `unpack_sprite_key` reads them back. Each argument fits its field. A packed key unpacks to the same six integers. A second pack writes the same bits. `operator==` is true when `hi` and `lo` are both equal. Both operators are members. There are no default member initializers. Value-initialization stores `0`. `SpriteKey` is trivially copyable and trivially destructible. The functions do not allocate.
 
-Opaque draws sort front-to-back only by this key (layer, then material). They do not sort by depth. Transparent draws use the same key. Painter's order is the layer, then entity id. A depth sort of transparent sprites is not in v1.
+`sprite_key` packs one sprite. The pass comes from `sort_pass(blend)`. The layer is `sprite.layer`. The pipeline index is the argument. The material index is `sprite.material.index`. The entity fields are `sprite.entity_index` and `sprite.entity_generation`. `material.generation`, the transform, `uv_rect`, and `color` are not key fields. It checks in this order:
+
+1. `blend` is not `Opaque`, `Alpha`, or `Premultiplied`: `InvalidArgument`.
+2. `sprite.layer > 255`: `InvalidArgument`.
+3. `pipeline_index > 65535`: `InvalidArgument`.
+
+On failure `out` is unchanged. On success `out` is the packed key. Two sprites that share a pass, a layer, a pipeline, and a material index still order by entity index, then generation. A smaller entity index is less even when its generation is larger. `Alpha` and `Premultiplied` share pass `1`, so they compare equal when the other fields are equal. `Opaque` (pass `0`) is less than `Alpha` when the other fields are equal.
+
+The draw sequence is a pure function of this order. Equal keys are not expected. `std::stable_sort` still runs on `(hi, lo)`.
+
+Draws sort by `SortKey::operator<` only: pass, then layer, then pipeline, then material, then sequence. They do not sort by depth. Opaque and transparent draws use that same key. Within one batch, painter's order is entity index, then entity generation. A depth sort of transparent sprites is not in v1.
 
 ### Batching
 

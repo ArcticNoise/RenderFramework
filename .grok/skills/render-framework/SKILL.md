@@ -954,7 +954,7 @@ protected:
 
 The header includes `EStatus.hpp` and the three GPU handle headers. It forward-declares `TextureDesc`, `TextureUpload`, `BufferDesc`, `PipelineDesc`, and `CommandStream`. Copy is deleted. `~Device` is defined in a Core `.cpp`. No `dynamic_cast`. No RTTI. Core tests do not subclass `Device`.
 
-`submit` is the seam for clear, camera uniforms, and one instanced draw per `DrawSprites`. `GlDevice::submit` returns `Unsupported` and does not read the stream. The clear and the draws are later tasks.
+`submit` is the seam for a clear, camera uniforms, and one instanced draw per `DrawSprites`. `GlDevice::submit` writes the clear into the framebuffer the caller has bound. A positive `draw_count` is `Unsupported`. The checks are in the `GlDevice` section.
 
 ### GL device description
 
@@ -1102,7 +1102,15 @@ On success the GL name is a program object. The shaders are detached and deleted
 
 `texture_name`, `buffer_name`, `pipeline_name`, and `pipeline_blend` return `InvalidArgument` when the device is not initialized and `StaleHandle` for a stale handle, leaving `out` unchanged. A name query after `destroy_*` is `StaleHandle` even while the queued GL name still exists. `frame_ring` returns the owned ring. Before `init` that ring is not initialized.
 
-`submit` returns `Unsupported` and does not read the stream.
+`submit` checks, in order. It does not modify the stream, so `command_hash` is unchanged. It does not call `begin_frame` or `end_frame`.
+
+1. Not initialized is `InvalidArgument`. The stream is not read. GL is not called.
+2. A non-finite clear channel, in the order `clear_r`, `clear_g`, `clear_b`, `clear_a`, is `InvalidArgument`. GL is not called.
+3. `draw_count > 0` is `Unsupported`. Draws and instances are not read. GL is not called. Camera uniforms and instanced draws are a later task.
+4. A null loader pointer this call needs is `BackendFailure`. GL is not called.
+5. A GL call fails is `BackendFailure`.
+
+A return before any GL call leaves the bound framebuffer unchanged and does not drain `glGetError`. On success the flag is clear. The clear target is the draw framebuffer the caller bound. Scissor, dither, and `GL_FRAMEBUFFER_SRGB` are disabled for the clear, the color mask is set to all true, and those four are restored. An 8-bit channel is `round(clamp(c, 0, 1) * 255)` with ties to even. `-0` stores `0`. Draw and read buffers are left aimed at the cleared buffer: `GL_COLOR_ATTACHMENT0` for a framebuffer object, otherwise `GL_BACK` when `GL_DOUBLEBUFFER` is true and `GL_FRONT` when it is not. `glClear` uses the color bit only. The committed clear golden is exact on any renderer; the 1-level shaded tolerance does not apply.
 
 A call that invokes GL drains `glGetError` before that work and again before it returns. `Ok` and `BackendFailure` from that work leave the flag clear. A return before any GL call does not drain the flag. `glGetError` after each `Ok` is `GL_NO_ERROR`.
 

@@ -805,7 +805,7 @@ protected:
 
 The header includes `EStatus.hpp` and the three GPU handle headers. It forward-declares `TextureDesc`, `TextureUpload`, `BufferDesc`, `PipelineDesc`, and `CommandStream`. Copy is deleted. The destructor is defined in a Core `.cpp`, so the vtable has a home and Core is not header-only. No `dynamic_cast`. No RTTI. Tests of Core do not subclass `Device`. They hash the stream. Backend tests use `GlDevice`.
 
-`submit` is the seam that will consume a stream in order: clear, camera uniforms, then one instanced draw per `DrawSprites` command. `GlDevice::submit` returns `Unsupported` and does not read the stream. The clear and the draws are later tasks. It does not throw.
+`submit` consumes a stream in order: clear, then camera uniforms and one instanced draw per `DrawSprites` command. It does not throw. `GlDevice::submit` writes the clear into the framebuffer the caller has bound. A positive `draw_count` is `Unsupported` until draws exist. The checks are in the `GlDevice` section.
 
 Builtin pipelines are the three blend modes. Shader source lives in the backend.
 
@@ -967,7 +967,19 @@ On success the GL name is a program object. It is not a separate program-pipelin
 
 `frame_ring` returns the owned ring. Before `init` that ring is not initialized.
 
-`submit` returns `Unsupported` and does not read the stream, whether or not the device is initialized.
+`submit` checks, in order. It does not throw. It does not modify the stream, so `command_hash` is unchanged. It does not call `begin_frame` or `end_frame`.
+
+1. Not initialized is `InvalidArgument`. The stream is not read. GL is not called.
+2. A non-finite clear channel, in the order `clear_r`, `clear_g`, `clear_b`, `clear_a`, is `InvalidArgument`. GL is not called.
+3. `draw_count > 0` is `Unsupported`. The draw array and the instance array are not read. GL is not called. Camera uniforms and instanced draws are a later task.
+4. A loader pointer this call needs is null is `BackendFailure`. GL is not called.
+5. A GL call fails is `BackendFailure`.
+
+A check that returns before any GL call leaves the bound framebuffer unchanged.
+
+The clear target is the draw framebuffer the caller bound before `submit`. That is the offscreen drawable (the GLX pbuffer, or a hidden window on Windows) or a framebuffer object. `submit` does not allocate it and does not read the camera matrix, `stats`, or the capacities. `draw_count == 0` does not read `draws` or `instances`.
+
+For the clear, scissor, dither, and `GL_FRAMEBUFFER_SRGB` are disabled and the color mask is set to all true. Those four are then restored. Dither and an sRGB encode would change the stored bytes. With them off, an 8-bit channel is the unsigned normalized value of the clear float: clamp to `[0, 1]`, then `round(c * 255)` with ties to even. `-0` and `+0` store `0`. A channel below `0` or above `1` clamps. Draw and read buffers are set to the same color buffer and left there, so `glReadPixels` sees the clear: `GL_COLOR_ATTACHMENT0` when a framebuffer object is bound, otherwise `GL_BACK` when `GL_DOUBLEBUFFER` is true and `GL_FRONT` when it is not. `glClearColor` takes the four floats. `glClear` uses `GL_COLOR_BUFFER_BIT` only.
 
 A call that invokes GL drains `glGetError` before that work and again before it returns. `Ok` leaves the flag clear. `BackendFailure` from that work also leaves the flag clear. The status is the error. A check that returns before any GL call does not drain the flag.
 
@@ -1436,7 +1448,7 @@ Backend tests create an offscreen GL 4.1 core context and read pixels with `glRe
 
 The loader test runs the generator twice and compares the bytes. It reads the generated header: `glCreateShader` is present and a 4.3-only name (`glDispatchCompute`) is not. A null getter is `InvalidArgument`. A missing entry point is `Unsupported` and does not change pointers. With no current context, `load_functions()` is `Unsupported`. That case does not need a display. After `make_current` on the 64 by 64 offscreen context, `load_functions()` is `Ok` and `glCreateShader` creates a vertex shader. That success path skips when the display is unset or a 4.1 core context cannot be created. `LIBGL_ALWAYS_SOFTWARE=1` still requires `llvmpipe` in `GL_RENDERER`.
 
-Device tests construct a `GlDevice` on that same offscreen context after `load_functions`. Argument checks (a zero-size texture, a bad enumerator, capacity 0, a stale handle, `frames_in_flight` of 0 and of 5) do not need a display. Create, upload, write, and shader compile or link tests skip when the display is unset or a 4.1 core context cannot be created. `LIBGL_ALWAYS_SOFTWARE=1` still requires `llvmpipe` in `GL_RENDERER`. A second destroy of the same handle is `StaleHandle`. `glGetError` is clear after `Ok`. A compile or link failure is `BackendFailure` and deletes every shader and program name from that attempt.
+Device tests construct a `GlDevice` on that same offscreen context after `load_functions`. Argument checks (a zero-size texture, a bad enumerator, capacity 0, a stale handle, `frames_in_flight` of 0 and of 5, an uninitialized `submit`, a non-finite clear, a positive `draw_count`, a null clear loader pointer) do not need a display. Create, upload, write, shader compile or link, and clear readback tests skip when the display is unset or a 4.1 core context cannot be created. `LIBGL_ALWAYS_SOFTWARE=1` still requires `llvmpipe` in `GL_RENDERER`. A second destroy of the same handle is `StaleHandle`. `glGetError` is clear after `Ok`. A compile or link failure is `BackendFailure` and deletes every shader and program name from that attempt.
 
 Linux, verified on the development VM (Mesa 25.2.8, llvmpipe LLVM 20.1.2):
 
@@ -1444,9 +1456,11 @@ Linux, verified on the development VM (Mesa 25.2.8, llvmpipe LLVM 20.1.2):
 - The pbuffer needs an X display. On this VM `DISPLAY=:1` already works with `LIBGL_ALWAYS_SOFTWARE=1`. With `DISPLAY` unset, `XOpenDisplay` fails. Start `Xvfb` and point `DISPLAY` at it when that happens.
 - Mesa may report `4.5 (Core Profile)` for a 4.1 request. Accept any core context whose version is at least 4.1, and only call 4.1 entry points.
 
-A clear-color test is exact on any renderer. A shaded golden image runs only when `GL_RENDERER` contains `llvmpipe`. Otherwise the test `GTEST_SKIP`s after the clear-color check, so a different GPU does not fail a llvmpipe image and does not count as a pass of that image. Channel tolerance for the llvmpipe golden is 1 level in 8-bit RGBA. That tolerance is not a hash. The hash remains the CPU stream.
+A clear-color test is exact on any renderer. The committed golden is `tests/gl/golden/clear_4x4.rgba`: ASCII, first line `4 4`, then one pixel per line as decimal `R G B A`. It is a 4 by 4 solid clear of `(0, 0.25, 0.5, 1)`, so every pixel is `0 64 128 255`. Those bytes are the 8-bit clear value from the `submit` section. The test binds a `GL_RGBA8` framebuffer object of that size on the offscreen context, calls `submit` with a clear-only stream, and `glReadPixels` matches the file on every channel. Tolerance for this clear is 0. `0` and `1` read back as `0` and `255` from the default framebuffer as well, at any channel size. A fractional clear of the default framebuffer is compared only when that buffer is 8 bits per channel.
 
-Windows golden tests will use a hidden window and an FBO. They are compiled under MSVC and run on a Windows machine. They are not run here.
+A shaded golden image runs only when `GL_RENDERER` contains `llvmpipe`. Otherwise the test `GTEST_SKIP`s after the clear-color check, so a different GPU does not fail a llvmpipe image and does not count as a pass of that image. Channel tolerance for the llvmpipe golden is 1 level in 8-bit RGBA. That tolerance is not a hash. The hash remains the CPU stream. The shaded tolerance does not apply to a clear.
+
+Linux clear tests use the GLX pbuffer and, for the committed image, an RGBA8 framebuffer object. Windows golden tests will use a hidden window and an FBO. They are compiled under MSVC and run on a Windows machine. They are not run here.
 
 ## Performance
 

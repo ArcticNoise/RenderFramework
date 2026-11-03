@@ -11,6 +11,7 @@
 #include <rf/core/ETextureFormat.hpp>
 #include <rf/core/buffer_desc.hpp>
 #include <rf/core/buffer_handle.hpp>
+#include <rf/core/command_stream.hpp>
 #include <rf/core/frame_ring_desc.hpp>
 #include <rf/core/pipeline_desc.hpp>
 #include <rf/core/pipeline_handle.hpp>
@@ -48,6 +49,16 @@ namespace
     constexpr rf::gl::GLenum k_max_texture_size = 0x0D33;
     constexpr rf::gl::GLenum k_unpack_alignment = 0x0CF5;
     constexpr rf::gl::GLenum k_unpack_row_length = 0x0CF2;
+    constexpr rf::gl::GLbitfield k_color_buffer_bit = 0x00004000;
+    constexpr rf::gl::GLenum k_scissor_test = 0x0C11;
+    constexpr rf::gl::GLenum k_dither = 0x0BD0;
+    constexpr rf::gl::GLenum k_framebuffer_srgb = 0x8DB9;
+    constexpr rf::gl::GLenum k_color_writemask = 0x0C23;
+    constexpr rf::gl::GLenum k_draw_framebuffer_binding = 0x8CA6;
+    constexpr rf::gl::GLenum k_doublebuffer = 0x0C32;
+    constexpr rf::gl::GLenum k_front = 0x0404;
+    constexpr rf::gl::GLenum k_back = 0x0405;
+    constexpr rf::gl::GLenum k_color_attachment0 = 0x8CE0;
     constexpr rf::gl::GLint k_gl_true = 1;
 
     constexpr const char* k_builtin_vertex = "#version 410 core\n"
@@ -416,6 +427,106 @@ namespace
         PixelStore(const PixelStore&) = delete;
         PixelStore& operator=(const PixelStore&) = delete;
     };
+
+    bool finite_channel(float value)
+    {
+        const float inf = std::numeric_limits<float>::infinity();
+        return value == value && value != inf && value != -inf;
+    }
+
+    bool clear_procs()
+    {
+        return rf::gl::glGetError != nullptr && rf::gl::glClear != nullptr &&
+               rf::gl::glClearColor != nullptr && rf::gl::glIsEnabled != nullptr &&
+               rf::gl::glEnable != nullptr && rf::gl::glDisable != nullptr &&
+               rf::gl::glColorMask != nullptr && rf::gl::glGetBooleanv != nullptr &&
+               rf::gl::glGetIntegerv != nullptr && rf::gl::glDrawBuffer != nullptr &&
+               rf::gl::glReadBuffer != nullptr;
+    }
+
+    struct ClearMask
+    {
+        rf::gl::GLboolean scissor = 0;
+        rf::gl::GLboolean dither = 0;
+        rf::gl::GLboolean srgb = 0;
+        rf::gl::GLboolean color[4] = {};
+        bool queried = false;
+    };
+
+    void set_cap(rf::gl::GLenum cap, rf::gl::GLboolean enabled)
+    {
+        if (enabled != 0)
+        {
+            rf::gl::glEnable(cap);
+        }
+        else
+        {
+            rf::gl::glDisable(cap);
+        }
+    }
+
+    bool begin_clear(ClearMask& saved)
+    {
+        saved.scissor = rf::gl::glIsEnabled(k_scissor_test);
+        saved.dither = rf::gl::glIsEnabled(k_dither);
+        saved.srgb = rf::gl::glIsEnabled(k_framebuffer_srgb);
+        rf::gl::glGetBooleanv(k_color_writemask, saved.color);
+
+        if (take_errors())
+        {
+            return false;
+        }
+
+        saved.queried = true;
+        rf::gl::glDisable(k_scissor_test);
+        rf::gl::glDisable(k_dither);
+        rf::gl::glDisable(k_framebuffer_srgb);
+        rf::gl::glColorMask(1, 1, 1, 1);
+        return !take_errors();
+    }
+
+    void end_clear(const ClearMask& saved)
+    {
+        if (!saved.queried)
+        {
+            return;
+        }
+
+        set_cap(k_scissor_test, saved.scissor);
+        set_cap(k_dither, saved.dither);
+        set_cap(k_framebuffer_srgb, saved.srgb);
+        rf::gl::glColorMask(saved.color[0], saved.color[1], saved.color[2], saved.color[3]);
+    }
+
+    bool aim_clear_buffer()
+    {
+        rf::gl::GLint draw_fbo = 0;
+        rf::gl::glGetIntegerv(k_draw_framebuffer_binding, &draw_fbo);
+
+        if (take_errors())
+        {
+            return false;
+        }
+
+        rf::gl::GLenum buffer = k_color_attachment0;
+
+        if (draw_fbo == 0)
+        {
+            rf::gl::GLboolean double_buffer = 0;
+            rf::gl::glGetBooleanv(k_doublebuffer, &double_buffer);
+
+            if (take_errors())
+            {
+                return false;
+            }
+
+            buffer = double_buffer != 0 ? k_back : k_front;
+        }
+
+        rf::gl::glDrawBuffer(buffer);
+        rf::gl::glReadBuffer(buffer);
+        return !take_errors();
+    }
 } // namespace
 
 namespace rf::gl
@@ -1106,9 +1217,72 @@ namespace rf::gl
         return rf::core::EStatus::Ok;
     }
 
-    rf::core::EStatus GlDevice::submit(const rf::core::CommandStream&)
+    rf::core::EStatus GlDevice::submit(const rf::core::CommandStream& stream)
     {
-        return rf::core::EStatus::Unsupported;
+        if (!inited_)
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        if (!finite_channel(stream.clear_r))
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        if (!finite_channel(stream.clear_g))
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        if (!finite_channel(stream.clear_b))
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        if (!finite_channel(stream.clear_a))
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        if (stream.draw_count > 0)
+        {
+            return rf::core::EStatus::Unsupported;
+        }
+
+        if (!clear_procs())
+        {
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        take_errors();
+        ClearMask saved{};
+
+        if (!begin_clear(saved))
+        {
+            end_clear(saved);
+            take_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        if (!aim_clear_buffer())
+        {
+            end_clear(saved);
+            take_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        rf::gl::glClearColor(stream.clear_r, stream.clear_g, stream.clear_b, stream.clear_a);
+        rf::gl::glClear(k_color_buffer_bit);
+        const bool failed = take_errors();
+        end_clear(saved);
+        const bool restore_failed = take_errors();
+
+        if (failed || restore_failed)
+        {
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        return rf::core::EStatus::Ok;
     }
 
     rf::core::EStatus GlDevice::texture_name(rf::core::TextureHandle handle,

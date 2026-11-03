@@ -1,0 +1,36 @@
+#!/bin/sh
+# Format, style, Debug build, tests. Installed by tools/install_hooks.sh.
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+if command -v clang-format >/dev/null 2>&1; then
+    clang_format=clang-format
+elif command -v clang-format-18 >/dev/null 2>&1; then
+    clang_format=clang-format-18
+else
+    echo "pre-commit: clang-format not found" >&2
+    exit 1
+fi
+
+files=""
+for dir in include src tests; do
+    if [ -d "$dir" ]; then
+        found=$(find "$dir" -type f \( -name '*.hpp' -o -name '*.h' -o -name '*.cpp' -o -name '*.cc' \))
+        files="$files $found"
+    fi
+done
+
+# shellcheck disable=SC2086
+if [ -n "$(echo $files)" ]; then
+    # shellcheck disable=SC2086
+    $clang_format --dry-run --Werror $files
+    echo "clang-format: clean"
+fi
+
+python3 tools/check_style.py
+
+build_dir=build/hook
+cmake -S . -B "$build_dir" -DCMAKE_BUILD_TYPE=Debug
+cmake --build "$build_dir" --parallel
+ctest --test-dir "$build_dir" --output-on-failure

@@ -280,6 +280,9 @@ struct RenderScene
     SpriteInstance* sprites = nullptr;
     std::uint32_t sprite_count = 0;
     std::uint32_t sprite_capacity = 0;
+    Light* lights = nullptr;
+    std::uint32_t light_count = 0;
+    std::uint32_t light_capacity = 0;
     MaterialDesc* materials = nullptr;
     std::uint32_t material_count = 0;
     std::uint32_t material_capacity = 0;
@@ -294,9 +297,9 @@ EStatus fill_materials(
 EStatus fill_sprites(RenderScene& scene, const SpriteInstance* source, std::uint32_t count);
 ```
 
-The caller owns the storage. A default scene is empty: a zero camera, null arrays, and zero counts. Core does not allocate the scene. `fill_materials` and `fill_sprites` write into the arrays the caller provided and do not call `operator new` or `malloc`, and do not use a container that grows. `build_commands` reads the scene and does not retain the pointers. `MaterialDesc`, `SpriteInstance`, and `RenderScene` are trivially copyable and trivially destructible.
+The header forward-declares `Light`. The caller owns the storage. A default scene is empty: a zero camera, null arrays, and zero counts. Core does not allocate the scene. `fill_materials` and `fill_sprites` write into the arrays the caller provided and do not call `operator new` or `malloc`, and do not use a container that grows. They do not read or write `lights`. `build_commands` reads the scene and does not retain the pointers. `MaterialDesc`, `SpriteInstance`, `Light`, and `RenderScene` are trivially copyable and trivially destructible.
 
-`Camera camera` is the first member, value-initialized. `Light* lights`, `light_count`, and `light_capacity` are not members yet. They are inserted between the sprite span and the material span when `Light` is added. Those fields are omitted so this storage does not take on that record.
+`Camera camera` is the first member, value-initialized. `Light* lights`, `light_count`, and `light_capacity` sit between the sprite span and the material span. Value-initialization stores a null light pointer and zero counts.
 
 On failure, both functions leave `sprite_count` or `material_count`, the destination prefix, and `handles` unchanged. The source range and the destination prefix must not overlap.
 
@@ -392,6 +395,23 @@ struct GpuSpriteInstance
 
 There are no default member initializers. Value-initialization zeroes the record. `GpuSpriteInstance` is trivially copyable and trivially destructible. The record is 20 floats, 80 bytes, a multiple of 16. The padding exists so a vertex stride can be 16-byte aligned. Three trailing pads leave 72 bytes, which is not a multiple of 16, so the record has five (`pad0` through `pad4`). `normal_scale` multiplies the tangent-space xy of the sampled normal before renormalization. It is `+1` unless a later task exposes it on the sprite. Every pad the build writes is `+0`.
 
+`include/rf/core/light_tile.hpp`
+
+```cpp
+constexpr std::uint32_t k_tile_size = 128;
+constexpr std::uint32_t k_max_lights_per_tile = 16;
+constexpr std::uint32_t k_max_directional_lights = 4;
+constexpr std::uint32_t k_max_lights = 256;
+
+struct LightTile
+{
+    std::uint32_t count;
+    std::uint32_t indices[k_max_lights_per_tile];
+};
+```
+
+There are no default member initializers. Value-initialization zeroes the record, including every index. `LightTile` is trivially copyable and trivially destructible. `indices[i]` for `i < count` is an index into the scene light array. Slots at and after `count` are `0`. The constants are the grid caps: tile edge `128` pixels, `16` point or spot lights stored in one tile, `4` directional lights, and `256` lights in the scene list.
+
 `include/rf/core/command_stream.hpp`
 
 ```cpp
@@ -417,14 +437,19 @@ struct CommandStream
     std::uint32_t material_count;
     const Light* lights;
     std::uint32_t light_count;
+    LightTile* tiles;
+    std::uint32_t tile_count;
+    std::uint32_t tile_capacity;
+    std::uint32_t tiles_x;
+    std::uint32_t tiles_y;
 
     std::uint64_t command_hash() const;
 };
 ```
 
-The header includes `camera_matrices.hpp` and `build_stats.hpp` and forward-declares `DrawSpritesCommand`, `GpuSpriteInstance`, `MaterialDesc`, and `Light`. There are no default member initializers. Value-initialization zeroes every field, including a zero `CameraMatrices` and null material and light pointers. `CommandStream` is trivially copyable and trivially destructible. `command_hash` reads the stream. It does not build one and it does not allocate. `draw_count == 0` does not read `draws`, `instances`, `materials`, `lights`, or the viewport. `instance_count == 0` does not read `instances`. A non-zero count requires that pointer to address that many readable elements.
+The header includes `camera_matrices.hpp` and `build_stats.hpp` and forward-declares `DrawSpritesCommand`, `GpuSpriteInstance`, `MaterialDesc`, `Light`, and `LightTile`. There are no default member initializers. Value-initialization zeroes every field, including a zero `CameraMatrices` and null material, light, and tile pointers. `CommandStream` is trivially copyable and trivially destructible. `command_hash` reads the stream. It does not build one and it does not allocate. `draw_count == 0` does not read `draws`, `instances`, `materials`, `lights`, or the viewport. `instance_count == 0` does not read `instances`. `tile_count == 0` does not read `tiles`. A non-zero count requires that pointer to address that many readable elements.
 
-`viewport_*` is the framebuffer rectangle for a shaded draw, lower left, y-up, in pixels. It is not a matrix term. `materials` and `material_count` are the table a `DrawSprites` material handle indexes. `lights` and `light_count` are the forward-light list for that submit. `build_commands` copies the four viewport integers from the camera and does not write the material or light fields, so a caller can set those pointers before or after the build. None of those eight fields is an input to `command_hash`.
+`viewport_*` is the framebuffer rectangle for a shaded draw, lower left, y-up, in pixels. It is not a matrix term. `materials` and `material_count` are the table a `DrawSprites` material handle indexes. `lights` and `light_count` are the forward-light list for that submit. `tiles` is the caller-owned grid `build_commands` fills. `build_commands` copies the four viewport integers from the camera. It copies `lights` and `light_count` from the scene. It does not write `materials`, `material_count`, the `tiles` pointer, or `tile_capacity`. `viewport_*`, `materials`, `material_count`, `lights`, and `light_count` are not inputs to `command_hash`. `tile_count == 0` appends no tile bytes. A positive `tile_count` appends the tile records below.
 
 `include/rf/core/build_desc.hpp`
 
@@ -445,6 +470,7 @@ There is no default member initializer. Value-initialization stores `0`. `BuildD
 4. `SetCamera`: `u8` `ECommandType::SetCamera`, then `camera.clip[0]` through `camera.clip[15]`.
 5. Each `draws[i]` from `0` to `draw_count - 1`: `u8` `ECommandType::DrawSprites`, then `sort_key.value` as `u64`, `pipeline.index`, `pipeline.generation`, `material.index`, `material.generation`, `first_instance`, `instance_count`.
 6. `u32` `instance_count`, then each `instances[i]` field in declaration order.
+7. When `tile_count > 0`: `u32` `tile_count`, `u32` `tiles_x`, `u32` `tiles_y`, then each `tiles[i]` in order as `u32` `count` and `k_max_lights_per_tile` `u32` indices. Unused index slots are `0`. `tile_count == 0` appends nothing and does not read `tiles`.
 
 The command order is fixed, then sorted:
 
@@ -1233,10 +1259,25 @@ Checks, in this order. The first failure returns and leaves `out` unchanged.
 15. The batch count is greater than `draw_capacity` is `OutOfCapacity`. Zero draws and `draw_capacity == 0` is success.
 16. The batch count is greater than `0` and `draws == nullptr` is `InvalidArgument`.
 17. Each instance is checked in batch order. On one thread it is evaluated into a temporary. On more than one thread the check reads the worker scratch. A non-finite field is `InvalidArgument`. A product or a `sin` / `cos` result can overflow after the inputs themselves were finite.
+18. `light_count > light_capacity` is `InvalidArgument`.
+19. `light_count > k_max_lights` is `OutOfCapacity`. `256` fits. `257` does not. The light array is not read.
+20. `light_count > 0` and `lights == nullptr` is `InvalidArgument`.
+21. Each light, in index order. The first failure returns. A type other than the four named values is `InvalidArgument`. A non-finite field after the type, in struct order, is `InvalidArgument`. A non-finite `color * intensity` channel is `InvalidArgument`. A directional or spot light whose `direction_x * direction_x + direction_y * direction_y` is `0` is `InvalidArgument`. A point or spot light whose `range` is not greater than `0` is `InvalidArgument`. A spot light whose `inner_angle < 0` or whose `outer_angle < inner_angle` is `InvalidArgument`. The second ambient light is `InvalidArgument`. The fifth directional light is `OutOfCapacity`. Point and spot lights are not rejected for count. They are culled per tile below.
+22. When the list has at least one point or spot light, the grid is `tiles_x = ceil(viewport_width / 128)` and `tiles_y = ceil(viewport_height / 128)`, using integer division that does not overflow. `viewport_width` and `viewport_height` are already non-zero. A product `tiles_x * tiles_y` that does not fit in `uint32_t`, or that is greater than `tile_capacity`, is `OutOfCapacity`. A positive product and `tiles == nullptr` is `InvalidArgument`. No point or spot light skips this check and does not read `tiles`.
 
 Sprites are ordered by `SpriteKey::operator<` with `std::stable_sort` on the caller. Equal keys keep their input order. The sort storage is one temporary block proportional to `sprite_count`, allocated with `malloc` after the checks that do not need it, and freed before return. The function does not allocate the draw or instance arrays and does not retain scene or stream pointers. `std::stable_sort` may allocate a temporary buffer of its own and frees it before return.
 
-A batch is a maximal run of equal sprite-key `hi` words after that sort. One `DrawSprites` per run. `pipeline` is `PipelineHandle{pipeline_index, 1}`. `material` is the first sprite's material handle. `first_instance` is the running instance cursor, and the first draw starts at `0`. `instance_count` is the run length. The draw's `SortKey` uses the run's pass, layer, pipeline index, material index, and the sequence, which is that draw's index. Draws are written already ordered by `SortKey::operator<`. Instances use the batching matrix above and are written in that same order. Each stored float, including `uv_rect`, `color`, the clear color, and the clip matrix, stores `-0` as `+0`. `normal_scale` is `+1`. The pads are `+0`. `stats.sprite_count` is the scene sprite count. `stats.batch_count` is the draw count. `stats.clipped_lights` is `0` until lights exist. `draw_count` and `instance_count` are replaced, not incremented. The capacities are not modified. `viewport_x`, `viewport_y`, `viewport_width`, and `viewport_height` are copied from the camera. `materials`, `material_count`, `lights`, and `light_count` are left unchanged. A second build into the same storage with the same scene writes the same bytes and the same hash.
+A batch is a maximal run of equal sprite-key `hi` words after that sort. One `DrawSprites` per run. `pipeline` is `PipelineHandle{pipeline_index, 1}`. `material` is the first sprite's material handle. `first_instance` is the running instance cursor, and the first draw starts at `0`. `instance_count` is the run length. The draw's `SortKey` uses the run's pass, layer, pipeline index, material index, and the sequence, which is that draw's index. Draws are written already ordered by `SortKey::operator<`. Instances use the batching matrix above and are written in that same order. Each stored float, including `uv_rect`, `color`, the clear color, and the clip matrix, stores `-0` as `+0`. `normal_scale` is `+1`. The pads are `+0`. `stats.sprite_count` is the scene sprite count. `stats.batch_count` is the draw count. `draw_count` and `instance_count` are replaced, not incremented. The capacities are not modified. `viewport_x`, `viewport_y`, `viewport_width`, and `viewport_height` are copied from the camera. `materials` and `material_count` are left unchanged. `lights` and `light_count` are copied from the scene. `tiles` and `tile_capacity` are left unchanged. A second build into the same storage with the same scene writes the same bytes and the same hash.
+
+No point or spot light writes `tile_count = 0`, `tiles_x = 0`, `tiles_y = 0`, and `stats.clipped_lights = 0`, and does not read or write tile elements. Otherwise the grid is written on the calling thread after the workers have joined. Tile `(tx, ty)` is stored at `ty * tiles_x + tx`. `ty = 0` is the bottom row, y-up, matching `gl_FragCoord`. Each stored `LightTile` has `count <= 16`. `indices[0 .. count)` are the kept light indices in ascending input order. The remaining index slots are `0`.
+
+The tile's closed world rectangle is the image of its closed pixel edges. Pixel edges are `x0 = viewport_x + tx * 128`, `x1 = viewport_x + min((tx + 1) * 128, viewport_width)`, and the same in `y`. A window coordinate maps by `clip = ((window - viewport_origin) / viewport_extent) * 2 - 1` and `world = center + clip * half`, with `half_x = half_extent_y * aspect` and `half_y = half_extent_y`. The rectangle uses the min and max of each pair of edges, so a negative `aspect` or `half_extent_y` still produces a closed box. The expressions are straight-line float arithmetic on the calling thread.
+
+A point light overlaps that box when the squared distance from `(position_x, position_y)` to the box is `<= range * range`. Distance is `0` inside the box. Equality overlaps, so a light on a shared edge is in both tiles. A spot light overlaps when that disk test passes and its closed infinite outer cone overlaps the box. `outer_angle >= π` skips the cone test and uses the disk. The cone's axis is the travel direction normalized with `1 / sqrt`. A point `p` is inside the cone when `dot(p - position, axis) >= length(p - position) * cos(outer_angle)`, apex included. `cos` and `sin` come from the C++ math library on the calling thread. The apex inside the box overlaps. A corner inside the cone overlaps. A boundary ray that touches the box overlaps. `std::cos(outer_angle)` is the threshold. The ray directions are the axis rotated by `+outer_angle` and `-outer_angle`.
+
+Point and spot lights are tested in ascending `tie`, then ascending input index. That order does not change the set. A tile keeps the 16 highest intensities. Equal intensity keeps the lower `tie`. Equal intensity and equal `tie` keep the lower input index. The kept indices are then stored in ascending input index so a later sum walks them in the same order as the full list. A point or spot light that overlaps at least one tile and is absent from at least one of those tiles increments `clipped_lights` by one. It is not incremented once per tile. A light that overlaps no tile is off-screen and is not clipped. Ambient and directional lights are not tile entries. Directional lights stay in the global list. More than four of them already failed check 21. More than one ambient already failed the same check.
+
+The grid is built on the calling thread in v1, after the joins and before `command_hash`. `thread_count` does not change tile bytes or the hash.
 
 The empty scene for the hash oracle has `sprite_count == 0`, `material_count == 0`, null arrays, zero capacities, and a camera `camera_matrices` accepts: center `(0, 0)`, `half_extent_y == 1`, `aspect == 1`, viewport origin `(0, 0)`, extent `(1, 1)`, clear `(0, 0, 0, 0)`. A default scene fails check 8 because `aspect == 0`. The empty scene returns `Ok`, `draw_count == 0`, `instance_count == 0`, `batch_count == 0`, `clipped_lights == 0`, and `ranges_used == 0`. Stored `clip[12]` and `clip[13]` are `+0`. Two calls write the same `command_hash`. An empty scene at any `thread_count > 0` matches that hash. `ranges_used` stays `0`.
 
@@ -1245,13 +1286,11 @@ The empty scene for the hash oracle has `sprite_count == 0`, `material_count == 
 - `ranges_used` workers start after the keys are packed and before `std::stable_sort`. Span `i` covers input indices `[begin, end)`. Let `base = sprite_count / ranges_used` and `extra = sprite_count % ranges_used`. The first `extra` spans contain `base + 1` sprites and the rest contain `base`. Spans are contiguous from index 0.
 - Worker `i` writes `GpuSpriteInstance` scratch slots for its input indices and nothing else. The scratch is `malloc`'d, one record per sprite, and freed before return. It is not the caller's instance array: the batch slot is not known until the sort, which runs after the joins.
 - The caller then sorts, batches, and copies scratch into `out.instances` in batch order. `thread_count == 1` does not allocate that scratch and still calls `write_instance` on the caller. Both paths use that function, so the stored bits match.
-- Light tile lists are built on the calling thread in v1. 64 lights against a 1080p grid of 128 px tiles is small next to 100k sprites. Moving that to workers later still writes one private list per tile and merges by tile index.
+- Light tile lists are built on the calling thread after the joins. 64 lights against a 1080p grid of 128 px tiles is small next to 100k sprites. Moving that to workers later still writes one private list per tile and merges by tile index. The overlap test, the 16-light keep rule, and `clipped_lights` are specified with the build checks above.
 - No atomics on the output. No job stealing that would change who writes which slot. A worker runs the same `write_instance` the main thread would have run.
 - The hash runs after the joins, on the caller. Workers do not hash.
 
-Tile size is 128 pixels. `k_max_lights_per_tile` is 16. `k_max_directional_lights` is 4. `k_max_lights` is 256. `k_max_sprites` reserved by callers in tests is up to `1 << 20`. The 16-bit sequence caps draws at 65536 (sequences `0` through `65535`), not sprites.
-
-Directional lights go into a global list, because they cover every tile. More than 4 returns `OutOfCapacity`. Point and spot lights are tested against each tile in ascending `tie` order. A tile that overflows keeps the 16 highest intensities. Equal intensity keeps the lower `tie`. Dropped lights increment `BuildStats::clipped_lights` once per dropped light, not once per tile. Ambient is one color summed on the caller, not a tile entry. More than one ambient light returns `InvalidArgument`.
+Tile size is 128 pixels. `k_max_lights_per_tile` is 16. `k_max_directional_lights` is 4. `k_max_lights` is 256. `k_max_sprites` reserved by callers in tests is up to `1 << 20`. The 16-bit sequence caps draws at 65536 (sequences `0` through `65535`), not sprites. The keep rule and the overlap test are the build checks above. Equal intensity and equal `tie` keep the lower input index.
 
 ## ECS extraction
 
@@ -1391,7 +1430,7 @@ The builtin vertex and fragment shaders are GLSL 410 core. The draw is `glDrawAr
 
 The normal sample is decoded from `[0, 1]` to `[-1, 1]`. `xy` is multiplied by `normal_scale`. A zero-length result becomes `(0, 0, 1)`. The world normal is `(tangent * n.x + bitangent * n.y, n.z)`, normalized the same way. Albedo is sampled on unit 0. An empty albedo handle binds a device-owned 1×1 linear white texel. The normal map is unit 1 and is required. `Rgba8Srgb` is `GL_SRGB8_ALPHA8`, so the sampler returns linear and the shader does not decode again. `Rgba8Unorm` and `Rgba8Normal` stay linear. Sprite `color` is a linear multiplier. Alpha is `albedo.a * color.a`. `alpha_cutoff > 0` discards when alpha is below it.
 
-Lights are evaluated at `z = 0`. `direction` is the direction light travels. The direction toward the light is its negation. `k_max_directional_lights` is 4. Point and spot together are capped at `k_max_lights_per_tile` (16). More than one ambient is `InvalidArgument`. Counts above those caps are `OutOfCapacity`.
+Lights are evaluated at `z = 0`. `direction` is the direction light travels. The direction toward the light is its negation. `k_max_directional_lights` is 4. One tile holds at most `k_max_lights_per_tile` (16) point or spot lights. The scene holds at most `k_max_lights` (256). More than one ambient is `InvalidArgument`. More than four directional lights, or more than 256 lights, is `OutOfCapacity`. A stream with `tile_count == 0` still rejects a seventeenth point or spot as `OutOfCapacity`, because that flat list is what the shader loops. A stream with a tile grid does not apply that flat cap. The build drops overflow per tile instead of failing.
 
 - Ambient adds `color * intensity` and ignores the normal. Zero ambient lights add black.
 - Directional `L` is the normalized negation of `(direction_x, direction_y, 0)`. A zero direction is `InvalidArgument`. The term is `color * intensity * max(dot(N, L), 0)`.
@@ -1407,7 +1446,7 @@ Output is `albedo.rgb * color.rgb * (ambient + lights)`. Premultiplied blend mul
 1. `draws == nullptr` is `InvalidArgument`.
 2. `viewport_width == 0` or `viewport_height == 0` is `InvalidArgument`. Any viewport edge that does not fit in `GLint` is `InvalidArgument`.
 3. A non-finite `camera.clip` element, index `0` through `15`, is `InvalidArgument`.
-4. `light_count > 0` and `lights == nullptr` is `InvalidArgument`. Each light is then checked in order. The second ambient is `InvalidArgument`. The fifth directional, or the seventeenth point or spot, is `OutOfCapacity`.
+4. `light_count > k_max_lights` is `OutOfCapacity`. `light_count > 0` and `lights == nullptr` is `InvalidArgument`. Each light is then checked in order. The second ambient is `InvalidArgument`. The fifth directional is `OutOfCapacity`. When `tile_count == 0`, the seventeenth point or spot is `OutOfCapacity` and `tiles` is not read. When `tile_count > 0`, `tiles == nullptr` is `InvalidArgument`. `tiles_x == 0` or `tiles_y == 0` is `InvalidArgument`. A product that overflows `uint32_t`, or that is not `tile_count`, is `InvalidArgument`. `tiles_x` must be `ceil(viewport_width / 128)` and `tiles_y` must be `ceil(viewport_height / 128)`. Each tile `count` above 16 is `InvalidArgument`. An index at or past `light_count`, or an index whose light is not point or spot, is `InvalidArgument`. The flat 16-light cap is not applied.
 5. `material_count > 0` and `materials == nullptr` is `InvalidArgument`.
 6. `instance_count > 0` and `instances == nullptr` is `InvalidArgument`.
 7. For each draw, in order: a `first_instance + instance_count` that overflows or passes `instance_count` is `InvalidArgument`. A non-finite instance field, in declaration order, is `InvalidArgument`.
@@ -1415,9 +1454,9 @@ Output is `albedo.rgb * color.rgb * (ambient + lights)`. Premultiplied blend mul
 9. For each draw: a material index outside `material_count`, or a generation other than `1`, is `StaleHandle`. `normal.generation == 0` is `InvalidArgument`. A normal texture that is not live is `StaleHandle`. An albedo whose generation is not `0` and is not live is `StaleHandle`. A pipeline that is not live is `StaleHandle`.
 10. No frame fence is open is `InvalidArgument`. Draws upload into the newest open epoch's instance buffer. `draw_count == 0` does not need a frame.
 
-A null loader pointer this call needs is `BackendFailure`. GL object creation for the quad vertex array, the per-slot instance buffers, and the white albedo runs after these checks and before the clear. A failure there leaves the framebuffer unchanged. The clear then runs as below. Each draw binds the program, the camera uniform, the light uniforms, the two textures, and the instance range at `first_instance`, and draws `instance_count` instances. `instance_count == 0` on a draw issues no draw call. A GL failure during a draw is `BackendFailure`. The clear may already be stored. `submit` does not modify the stream.
+A null loader pointer this call needs is `BackendFailure`. GL object creation for the quad vertex array, the per-slot instance buffers, the white albedo, and the tile-light texture runs after these checks and before the clear. A failure there leaves the framebuffer unchanged. The clear then runs as below. Each draw binds the program, the camera uniform, the light uniforms, the tile-light texture when `tile_count > 0`, the two material textures, and the instance range at `first_instance`, and draws `instance_count` instances. `instance_count == 0` on a draw issues no draw call. A GL failure during a draw is `BackendFailure`. The clear may already be stored. `submit` does not modify the stream.
 
-Tile lists are not built here. The light array on the stream is the list the shader loops. Culling that list per tile is a later task. The caps above match that later list: 4 directional lights and 16 point or spot lights.
+`tile_count == 0` leaves the fragment on the flat point list of at most 16. `tile_count > 0` makes the fragment shade the lights stored for its screen tile and not the flat list. The tile is `(int(gl_FragCoord) - viewport_origin) / 128`, clamped to the grid, at index `ty * tiles_x + tx`. The texture is `GL_RGBA32F`, width `1 + 16 * 3`, height `tile_count`, sampled with `texelFetch`. Texel `(0, tile)` stores `count` in `r`. Texel `1 + slot * 3` is position `(x, y, range, spot flag)`, the next is premultiplied color, and the next is `(direction_x, direction_y, inner_angle, outer_angle)`. The spot flag is `1` for a spot and `0` for a point. Empty slots are not fetched. The shade of each fetched light is the point and spot formula above, in stored index order. Ambient and directional lights stay in their global uniforms. A tiled draw and an untiled draw of the same pixels match within the 1-level golden tolerance when every light that affects those pixels is kept in the tile. Dropped lights are not part of that comparison.
 
 ## GL loader
 
@@ -1506,7 +1545,7 @@ A shaded golden image runs only when `GL_RENDERER` contains `llvmpipe`. Otherwis
 
 The shaded files are ASCII, same layout as the clear golden: first line `width height`, then one pixel per line as decimal `R G B A`, `glReadPixels` order (bottom row first, left to right). They were written from the formula in the Lighting section, not captured as an unknown blob. `tests/gl/golden/sprite_1x1.rgba` is the center pixel of one full-frame sprite. The camera center is `(1/16, 1/16)`, `half_extent_y` and `aspect` are `1`, the viewport is `1×1`, and the clear is `(0, 0, 0, 0)`. The sprite is at the origin, size `2×2`, rotation `0`, scale `1`, UV `(0, 0, 1, 1)`, color white, `normal_scale` `1`. Albedo is `1×1` `Rgba8Unorm` white. The normal map is `1×1` `Rgba8Normal` `(128, 255, 128, 255)`, tangent-space `(0, 1, 0)`. One directional light travels `(0, -1)`, color red, intensity `1`. The world normal is `+Y`, so `N·L` is `1` and the linear color is `(1, 0, 0)`. The `RGBA8` target is not sRGB, so the encode stores `255 0 0 255`. The camera offset keeps that pixel's center off the quad diagonal. It does not change a directional result.
 
-`tests/gl/golden/sprite_4x4.rgba` is the same light, albedo, and normal on a `4×4` target. The camera is centered at the origin with the same extents and a `4×4` viewport. The sprite center is `(0, 0.5)`, size `2×1`, so a center pivot covers world `y` in `[0, 1]` and `x` in `[-1, 1]`. Pixel centers are `(i + 0.5) / 2 - 1`. Rows 0 and 1 (`y` `-0.75` and `-0.25`) stay the clear `(0, 0, 0, 0)`. Rows 2 and 3 are the shaded red. That image is the y-up, center-pivot check. A `(0, 0, 1)` normal against the same light is darker (`N·L` is `0`). Both files were checked with `glReadPixels` on llvmpipe (`LIBGL_ALWAYS_SOFTWARE=1`, Mesa on this VM). A difference of one 8-bit level still passes. Point and spot pixels use the same formula in the test and the same tolerance. They are not extra files.
+`tests/gl/golden/sprite_4x4.rgba` is the same light, albedo, and normal on a `4×4` target. The camera is centered at the origin with the same extents and a `4×4` viewport. The sprite center is `(0, 0.5)`, size `2×1`, so a center pivot covers world `y` in `[0, 1]` and `x` in `[-1, 1]`. Pixel centers are `(i + 0.5) / 2 - 1`. Rows 0 and 1 (`y` `-0.75` and `-0.25`) stay the clear `(0, 0, 0, 0)`. Rows 2 and 3 are the shaded red. That image is the y-up, center-pivot check. A `(0, 0, 1)` normal against the same light is darker (`N·L` is `0`). Both files were checked with `glReadPixels` on llvmpipe (`LIBGL_ALWAYS_SOFTWARE=1`, Mesa on this VM). A difference of one 8-bit level still passes. Point and spot pixels use the same formula in the test and the same tolerance. They are not extra files. A tiled point-and-spot draw is compared to that same untiled formula. The scene keeps every light that affects the read pixels, including a light on a tile edge and a spot whose cone covers the sprite. An off-screen light and a spot aimed away from the sprite are in the list the CPU formula sums and contribute `0` at those pixels. The tiled image matches within one 8-bit level. That comparison is not a second golden file.
 
 Linux clear tests use the GLX pbuffer and, for the committed image, an RGBA8 framebuffer object. Windows golden tests will use a hidden window and an FBO. They are compiled under MSVC and run on a Windows machine. They are not run here.
 
@@ -1544,5 +1583,4 @@ Proposed caps, used by those budgets: 256 lights, 16 lights per tile, 4 directio
 
 ## Open questions
 
-1. Confirm the per-tile overflow policy: keep the 16 highest intensities, tie-break by lower `tie`, count the drops. The alternative is to fail the build with `OutOfCapacity`.
-2. Confirm v1 creates its own windows and does not adopt a foreign `HWND` or X window.
+1. Confirm v1 creates its own windows and does not adopt a foreign `HWND` or X window.

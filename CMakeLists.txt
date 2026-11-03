@@ -38,9 +38,11 @@ else()
 endif()
 
 add_library(Rendering.Core STATIC
+    src/core/build_commands.cpp
+    src/core/camera_matrices.cpp
+    src/core/command_stream.cpp
     src/core/module_info.cpp
-    src/core/render_scene.cpp
-    src/core/camera_matrices.cpp)
+    src/core/render_scene.cpp)
 add_library(Rendering.ECS STATIC src/ecs/module_info.cpp)
 add_library(Rendering.Backend.OpenGL STATIC src/gl/module_info.cpp)
 

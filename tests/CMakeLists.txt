@@ -4,6 +4,7 @@ add_executable(
     core/handle_test.cpp
     core/material_sprite_test.cpp
     core/camera_matrices_test.cpp
+    core/command_build_test.cpp
     core/sort_key_test.cpp)
 target_link_libraries(rf_core_tests PRIVATE Rendering.Core GTest::gtest_main rf_warnings)
 

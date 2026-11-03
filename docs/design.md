@@ -47,7 +47,7 @@ Sorts go through `std::stable_sort`. The key already contains a total tie-break,
 
 Core does not reduce floating-point values across threads. Workers write disjoint, pre-sized slots. The calling thread sorts, batches, and hashes after every worker has joined. Join order is ascending worker index, which is also ascending input range.
 
-`command_hash` is that calling-thread hash of the command stream. The test `CommandBuild.one_thread_matches_n_threads` (see `PLAN.md`) builds one scene at 1 thread and at N threads and compares both the hash and the command bytes. A debug counter `BuildStats::ranges_used` must equal `min(thread_count, sprite_count)` when `sprite_count > 0`, so an implementation that ignores `thread_count` fails.
+`command_hash` is that calling-thread hash of the command stream. The test `CommandBuild.one_thread_matches_n_threads` (see `PLAN.md`) builds one scene at 1 thread and at N threads and compares both the hash and the command bytes. A debug counter `BuildStats::ranges_used` must equal `min(thread_count, sprite_count)` when `sprite_count > 0`, and must equal `0` when `sprite_count == 0`, so an implementation that ignores `thread_count` fails. `ranges_used` is not an input to `command_hash`. Hashing it would make the hash depend on `thread_count`, which this contract forbids. The 1-vs-N test compares `ranges_used` on its own.
 
 `ecs::World::state_hash()` returns `std::uint64_t` and is a different oracle. Its contract is: the same public API call sequence, the same registered names, the same `ecs::WorldConfig` except `thread_count`, and the same `dt` sequence produce a bit-identical simulation, and `state_hash()` compares 1 thread vs N. The value covers each live entity (`index`, `generation`, component ids, component bytes) and each present singleton (id and bytes). Index `0` is the null hole and is not included. It is not a general byte hasher, and it does not hash the command stream. `command_hash` does not call it. A world-level test still compares `state_hash()` when the thing that changed is the world. A command-stream test compares `command_hash`. Equal means equal. Not "approximately equal".
 
@@ -61,10 +61,12 @@ Floats that enter the hash are canonicalized on the calling thread:
 
 The hash is FNV-1a 64. Offset basis `14695981039346656037`. Prime `1099511628211`. The byte layout is fixed:
 
-1. `u32` sprite count, `u32` batch count, `u32` clipped light count, `u32` ranges used
+1. `u32` sprite count, `u32` batch count, `u32` clipped light count
 2. `u32` command count
 3. For each command, in order: `u8` `ECommandType`, then the payload fields listed under that command, each integer little-endian, each float canonical
 4. `u32` instance count, then each `GpuSpriteInstance` in batch order, field by field, in the order the struct declares them
+
+`ranges_used` is not in that layout. The capacities and the stream pointers are not either.
 
 The libraries are compiled without `-ffast-math` and without `/fp:fast`. MSVC builds set `/fp:precise`. Orthographic matrix math is a straight-line function on the calling thread, not a parallel reduction, so the compiler is not invited to reassociate a sum.
 
@@ -316,9 +318,9 @@ On success it copies each desc into `materials[i]`, writes `MaterialHandle{i, 1}
 
 On success it copies each sprite into `sprites[i]` by assignment and sets `sprite_count = count`. The copy keeps `-0`. Non-finite sprite floats are not rejected here. Count `0` sets `sprite_count` to `0` and does not read or write sprite elements. Counts `1` and many fill the caller array. A second fill of the same source into a different array matches the first. The previous `sprite_count` is not a write offset: the fill starts at index `0`.
 
-`include/rf/core/command_stream.hpp`
+Each public command-stream type has its own header. `DrawSpritesCommand::sort_key` is `SortKey` from `include/rf/core/sort_key.hpp`. `draw_sprites_command.hpp` includes that header.
 
-`DrawSpritesCommand::sort_key` is `SortKey` from `include/rf/core/sort_key.hpp`. `command_stream.hpp` includes that header.
+`include/rf/core/ECommandType.hpp`
 
 ```cpp
 enum class ECommandType : std::uint8_t
@@ -327,7 +329,13 @@ enum class ECommandType : std::uint8_t
     SetCamera,
     DrawSprites,
 };
+```
 
+`Clear` is 1, `SetCamera` is 2, and `DrawSprites` is 3.
+
+`include/rf/core/draw_sprites_command.hpp`
+
+```cpp
 struct DrawSpritesCommand
 {
     SortKey sort_key;
@@ -336,7 +344,13 @@ struct DrawSpritesCommand
     std::uint32_t first_instance;
     std::uint32_t instance_count;
 };
+```
 
+There are no default member initializers. Value-initialization zeroes the record. `DrawSpritesCommand` is trivially copyable and trivially destructible.
+
+`include/rf/core/build_stats.hpp`
+
+```cpp
 struct BuildStats
 {
     std::uint32_t sprite_count;
@@ -344,20 +358,49 @@ struct BuildStats
     std::uint32_t clipped_lights;
     std::uint32_t ranges_used;
 };
+```
 
+There are no default member initializers. Value-initialization zeroes the record. `BuildStats` is trivially copyable and trivially destructible. `ranges_used` is the debug counter from the determinism contract. It is not hashed.
+
+`include/rf/core/gpu_sprite_instance.hpp`
+
+```cpp
 struct GpuSpriteInstance
 {
-    float world_xx, world_xy, world_tx;
-    float world_yx, world_yy, world_ty;
-    float u0, v0, u1, v1;
-    float color_r, color_g, color_b, color_a;
+    float world_xx;
+    float world_xy;
+    float world_tx;
+    float world_yx;
+    float world_yy;
+    float world_ty;
+    float u0;
+    float v0;
+    float u1;
+    float v1;
+    float color_r;
+    float color_g;
+    float color_b;
+    float color_a;
     float normal_scale;
-    float pad0, pad1, pad2;
+    float pad0;
+    float pad1;
+    float pad2;
+    float pad3;
+    float pad4;
 };
+```
 
+There are no default member initializers. Value-initialization zeroes the record. `GpuSpriteInstance` is trivially copyable and trivially destructible. The record is 20 floats, 80 bytes, a multiple of 16. The padding exists so a vertex stride can be 16-byte aligned. Three trailing pads leave 72 bytes, which is not a multiple of 16, so the record has five (`pad0` through `pad4`). `normal_scale` multiplies the tangent-space xy of the sampled normal before renormalization. It is `+1` unless a later task exposes it on the sprite. Every pad the build writes is `+0`.
+
+`include/rf/core/command_stream.hpp`
+
+```cpp
 struct CommandStream
 {
-    float clear_r, clear_g, clear_b, clear_a;
+    float clear_r;
+    float clear_g;
+    float clear_b;
+    float clear_a;
     CameraMatrices camera;
     DrawSpritesCommand* draws;
     std::uint32_t draw_count;
@@ -369,22 +412,37 @@ struct CommandStream
 
     std::uint64_t command_hash() const;
 };
+```
 
+The header includes `camera_matrices.hpp` and `build_stats.hpp` and forward-declares `DrawSpritesCommand` and `GpuSpriteInstance`. There are no default member initializers. Value-initialization zeroes every field, including a zero `CameraMatrices`. `CommandStream` is trivially copyable and trivially destructible. `command_hash` reads the stream. It does not build one and it does not allocate. `draw_count == 0` does not read `draws`. `instance_count == 0` does not read `instances`. A non-zero count requires that pointer to address that many readable elements.
+
+`include/rf/core/build_desc.hpp`
+
+```cpp
 struct BuildDesc
 {
     std::uint32_t thread_count;
 };
 ```
 
-`command_hash` reads the stream. It does not build one. `pad*` exists so the instance is a multiple of 16 bytes for vertex-attribute alignment. `normal_scale` multiplies the tangent-space xy of the sampled normal before renormalization. It is `1` unless a later task exposes it on the sprite.
+There is no default member initializer. Value-initialization stores `0`. `BuildDesc` is trivially copyable and trivially destructible.
+
+`command_hash` appends the bytes below. `-0` becomes `+0` as the float is appended. Every other float is its IEEE-754 bits. Integers are little-endian. The `u8` type byte is not padded to a wider integer.
+
+1. `u32` `stats.sprite_count`, `u32` `stats.batch_count`, `u32` `stats.clipped_lights`.
+2. `u32` command count, which is `2 + draw_count`.
+3. `Clear`: `u8` `ECommandType::Clear`, then `clear_r`, `clear_g`, `clear_b`, `clear_a`.
+4. `SetCamera`: `u8` `ECommandType::SetCamera`, then `camera.clip[0]` through `camera.clip[15]`.
+5. Each `draws[i]` from `0` to `draw_count - 1`: `u8` `ECommandType::DrawSprites`, then `sort_key.value` as `u64`, `pipeline.index`, `pipeline.generation`, `material.index`, `material.generation`, `first_instance`, `instance_count`.
+6. `u32` `instance_count`, then each `instances[i]` field in declaration order.
 
 The command order is fixed, then sorted:
 
 1. `Clear` from `camera.clear_*`
-2. `SetCamera` from `camera_matrices`
+2. `SetCamera` from `camera_matrices`, with `-0` stored as `+0`
 3. `DrawSprites` commands sorted by `SortKey::operator<`
 
-`Clear` and `SetCamera` are not in the draw array. They are the prefix fields above, and they are part of the hash.
+`Clear` and `SetCamera` are not in the draw array. They are the prefix fields above, and they are part of the hash. A build that returns `Ok` always contributes those two commands, including when the sprite count is `0`.
 
 ### Sort key
 
@@ -498,7 +556,7 @@ Draws sort by `SortKey::operator<` only: pass, then layer, then pipeline, then m
 
 After the sprite sort, a batch is a maximal run with the same pass, layer, pipeline, and material. One `DrawSprites` command per run. One instanced draw of a unit quad per command.
 
-The instance payload is `GpuSpriteInstance` in batch order. The 2x3 world matrix is built per sprite on its worker, into that sprite's slot:
+The instance payload is `GpuSpriteInstance` in batch order. The 2x3 world matrix is:
 
 ```
 xx = scale_x * width * cos(rotation)
@@ -509,7 +567,7 @@ yy = scale_y * height * cos(rotation)
 ty = y
 ```
 
-`sin` and `cos` run per sprite inside the worker. They are not a cross-thread reduction. The same libm input must produce the same bits on a given platform. The hash contract is per platform and per compiler, not across MSVC and gcc. The 1-vs-N test runs inside one process.
+`sin` and `cos` run per sprite. For `thread_count == 1` they run on the caller, while the instances are written in batch order. They are not a cross-thread reduction. The same libm input must produce the same bits on a given platform. The hash contract is per platform and per compiler, not across MSVC and gcc. The 1-vs-N test runs inside one process. `Alpha` and `Premultiplied` share a pass and do not share a pipeline index, so they do not batch together.
 
 GPU upload stays inside GL 4.1 core, because persistent mapped buffers (`glBufferStorage`, `GL_MAP_PERSISTENT_BIT`) are OpenGL 4.4 and are not part of the macOS 4.1 profile. The backend keeps a ring of instance-buffer ranges, one per frame in flight, and fills the range for the current epoch with `glBufferSubData` or with `glMapBufferRange` using `GL_MAP_INVALIDATE_RANGE_BIT` and `GL_MAP_UNSYNCHRONIZED_BIT`. The range is not reused until the fence for that epoch signals (`glFenceSync`, core since 3.2). Instanced drawing is `glDrawElementsInstanced` (core since 3.1). No bindless textures, no SSBOs, no compute.
 
@@ -726,13 +784,49 @@ EStatus build_commands(const RenderScene& scene, const BuildDesc& desc, CommandS
 
 `include/rf/core/build_commands.hpp`
 
+The header includes `EStatus.hpp` and forward-declares `RenderScene`, `BuildDesc`, and `CommandStream`. The function does not throw. On failure `out` is unchanged.
+
+The single-thread build accepts `thread_count == 1` only. That path does not spawn a thread. `thread_count == 0` is `InvalidArgument`. `thread_count > 1` is `Unsupported` and does not read the scene. The parallel split below is the later one-versus-N task. The signature already carries `thread_count`, so that task does not add a parameter. `ranges_used` on the single-thread path is `0` when `sprite_count == 0` and `1` when `sprite_count > 0`.
+
+Checks, in this order. The first failure returns and leaves `out` unchanged.
+
+1. `thread_count == 0` is `InvalidArgument`.
+2. `thread_count != 1` is `Unsupported`.
+3. `sprite_count > sprite_capacity` is `InvalidArgument`.
+4. `sprite_count > 0` and `sprites == nullptr` is `InvalidArgument`.
+5. `material_count > material_capacity` is `InvalidArgument`.
+6. `material_count > 0` and `materials == nullptr` is `InvalidArgument`.
+7. For each sprite, in index order:
+   1. A non-finite float, in the order `x`, `y`, `rotation`, `scale_x`, `scale_y`, `width`, `height`, `uv_rect[0]`, `uv_rect[1]`, `uv_rect[2]`, `uv_rect[3]`, `color[0]`, `color[1]`, `color[2]`, `color[3]`, is `InvalidArgument`.
+   2. `material.index >= material_count` or `material.generation != 1` is `StaleHandle`. Generation `1` is the only generation `fill_materials` issues.
+   3. The blend is the addressed material's `blend`. The pipeline index is `0` for `Opaque`, `1` for `Alpha`, and `2` for `Premultiplied`. `sprite_key` then packs that pass, the layer, that pipeline index, and the material index. A bad blend or a `layer > 255` is `InvalidArgument`.
+   4. `material.index > 65535` is `OutOfCapacity`. The draw key's material field is 16 bits. `65535` fits.
+8. A non-finite camera float, in the order `center_x`, `center_y`, `half_extent_y`, `aspect`, `clear_r`, `clear_g`, `clear_b`, `clear_a`, is `InvalidArgument`.
+9. `camera_matrices` is applied to a temporary. A failure returns that function's status.
+10. A non-finite temporary `clip` element, index `0` through `15`, is `InvalidArgument`.
+11. `sprite_count > instance_capacity` is `OutOfCapacity`.
+12. `sprite_count > 0` and `instances == nullptr` is `InvalidArgument`.
+13. Sort storage cannot be allocated is `OutOfMemory`.
+14. The batch count is greater than `65536` is `OutOfCapacity`. One draw uses one sequence. Sequences `0` through `65535` fit. `65536` draws fit. `65537` does not.
+15. The batch count is greater than `draw_capacity` is `OutOfCapacity`. Zero draws and `draw_capacity == 0` is success.
+16. The batch count is greater than `0` and `draws == nullptr` is `InvalidArgument`.
+17. Each instance is evaluated into a temporary, in batch order. A non-finite field is `InvalidArgument`. A product or a `sin` / `cos` result can overflow after the inputs themselves were finite.
+
+Sprites are ordered by `SpriteKey::operator<` with `std::stable_sort` on the caller. Equal keys keep their input order. The sort storage is one temporary block proportional to `sprite_count`, allocated with `malloc` after the checks that do not need it, and freed before return. The function does not allocate the draw or instance arrays and does not retain scene or stream pointers. `std::stable_sort` may allocate a temporary buffer of its own and frees it before return.
+
+A batch is a maximal run of equal sprite-key `hi` words after that sort. One `DrawSprites` per run. `pipeline` is `PipelineHandle{pipeline_index, 1}`. `material` is the first sprite's material handle. `first_instance` is the running instance cursor, and the first draw starts at `0`. `instance_count` is the run length. The draw's `SortKey` uses the run's pass, layer, pipeline index, material index, and the sequence, which is that draw's index. Draws are written already ordered by `SortKey::operator<`. Instances use the batching matrix above and are written in that same order. Each stored float, including `uv_rect`, `color`, the clear color, and the clip matrix, stores `-0` as `+0`. `normal_scale` is `+1`. The pads are `+0`. `stats.sprite_count` is the scene sprite count. `stats.batch_count` is the draw count. `stats.clipped_lights` is `0` until lights exist. `draw_count` and `instance_count` are replaced, not incremented. The capacities are not modified. A second build into the same storage with the same scene writes the same bytes and the same hash.
+
+The empty scene for the hash oracle has `sprite_count == 0`, `material_count == 0`, null arrays, zero capacities, and a camera `camera_matrices` accepts: center `(0, 0)`, `half_extent_y == 1`, `aspect == 1`, viewport origin `(0, 0)`, extent `(1, 1)`, clear `(0, 0, 0, 0)`. A default scene fails check 9 because `aspect == 0`. The empty scene returns `Ok`, `draw_count == 0`, `instance_count == 0`, `batch_count == 0`, `clipped_lights == 0`, and `ranges_used == 0`. Stored `clip[12]` and `clip[13]` are `+0`. Two calls write the same `command_hash`.
+
+When the parallel build replaces `Unsupported`:
+
 - `thread_count == 1` does not spawn a thread.
-- Otherwise the sprite range is split into `ranges_used` contiguous spans. Span `i` is a deterministic index interval. Worker `i` writes `GpuSpriteInstance` slots for its span and nothing else.
+- Otherwise the sprite range is split into `ranges_used` contiguous spans. `ranges_used` is `min(thread_count, sprite_count)` when `sprite_count > 0`, and `0` when `sprite_count == 0`. Span `i` is a deterministic index interval. Worker `i` writes `GpuSpriteInstance` slots for its span and nothing else.
 - Light tile lists are built on the calling thread in v1. 64 lights against a 1080p grid of 128 px tiles is small next to 100k sprites. Moving that to workers later still writes one private list per tile and merges by tile index.
 - No atomics on the output. No job stealing that would change who writes which slot. A worker may run the same pure function the main thread would have run.
 - The hash runs after the joins, on the caller.
 
-Tile size is 128 pixels. `k_max_lights_per_tile` is 16. `k_max_directional_lights` is 4. `k_max_lights` is 256. `k_max_sprites` reserved by callers in tests is up to `1 << 20`, and the 16-bit draw sequence caps draws at 65535, not sprites.
+Tile size is 128 pixels. `k_max_lights_per_tile` is 16. `k_max_directional_lights` is 4. `k_max_lights` is 256. `k_max_sprites` reserved by callers in tests is up to `1 << 20`. The 16-bit sequence caps draws at 65536 (sequences `0` through `65535`), not sprites.
 
 Directional lights go into a global list, because they cover every tile. More than 4 returns `OutOfCapacity`. Point and spot lights are tested against each tile in ascending `tie` order. A tile that overflows keeps the 16 highest intensities. Equal intensity keeps the lower `tie`. Dropped lights increment `BuildStats::clipped_lights` once per dropped light, not once per tile. Ambient is one color summed on the caller, not a tile entry. More than one ambient light returns `InvalidArgument`.
 
@@ -879,7 +973,7 @@ The loader is not a public header. It loads 4.1 core entry points and the extens
 
 GoogleTest is pinned by URL and hash in the root `CMakeLists.txt` (v1.15.2). It is not installed.
 
-Core tests build a `RenderScene` in memory and compare the command stream and `command_hash`. They do not open a window. Required cases include 0 sprites, 1 sprite, many sprites, a full capacity, a stale material handle, an empty scene, non-finite floats, `-0` versus `+0`, and `CommandBuild.one_thread_matches_n_threads`.
+Core tests build a `RenderScene` in memory and compare the command stream and `command_hash`. They do not open a window. Required cases include 0 sprites, 1 sprite, many sprites, a full capacity, a stale material handle, an empty scene, non-finite floats, `-0` versus `+0`, and `CommandBuild.one_thread_matches_n_threads`. The empty scene is the oracle in the threading section, not a default zero camera. The 1-vs-N case is the later task. The single-thread build covers `thread_count` of `0` and of `1`, and rejects a greater count with `Unsupported`.
 
 ECS tests build an ECSFramework `World`, run Late, and compare `command_hash` to a scene filled by hand from the same sprites. Required cases include an empty world, an empty query, one entity, many entities, a stale entity id reused with a new generation, and a `DependsOn<>` cycle (`ecs::EStatus::CycleDetected`, with `last_error()` the path). The 1-vs-N test is repeated on extraction when extraction itself is parallel. v1 extraction sorts on the caller, so the mandatory thread test is the Core build test. A world-level test still compares `state_hash()` at `thread_count` 1 and N.
 
@@ -921,7 +1015,9 @@ Proposed caps, used by those budgets: 256 lights, 16 lights per tile, 4 directio
 - The caller owns `RenderScene` and `CommandStream` storage.
 - Pivot is the sprite center. World and window are y-up.
 - The orthographic clip matrix is column-major, y-up, near `-1`, far `1` (`clip[10] == -1`). A non-zero viewport extent is validated and is not a matrix term. `camera_matrices` returns `EStatus` and writes `CameraMatrices`.
-- `command_hash` is FNV-1a 64 over the canonical stream, on the calling thread. It does not call `World::state_hash()`.
+- `command_hash` is FNV-1a 64 over the canonical stream, on the calling thread. It does not call `World::state_hash()`. `ranges_used` is not part of that hash.
+- `GpuSpriteInstance` is 20 floats (80 bytes). The draw pipeline index is the blend slot: `Opaque` 0, `Alpha` 1, `Premultiplied` 2.
+- The single-thread `build_commands` accepts `thread_count == 1` only. A greater count is `Unsupported` until the parallel build.
 - ECSFramework pin `a739570b36535030a8b6eadec13f26767a5c1464`, target `ECSFramework::ECSFramework`, via `add_subdirectory`. `Rendering.ECS` always links that alias.
 - `SceneBinding` stays, as a singleton, and is listed in `ExtractSprites`'s `Reads`. `singleton<T>()` returns `const T*`. `SystemContext` has no caller pointer.
 

@@ -7,7 +7,7 @@ description: Public API of the rf render framework. Read this before including h
 
 C++20 static libraries. Namespace root `rf`. Public headers are only under `include/rf/`. The umbrella is `include/rf/rf.hpp`.
 
-This document matches the `rf` headers. Lights, the command stream, the backend, and ECS extraction are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, the camera matrix, and the sort keys below are. The ECS calls in `docs/design.md` match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
+This document matches the `rf` headers. Lights, the backend, and ECS extraction are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, and the single-thread command build below are. The ECS calls in `docs/design.md` match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
 
 ## Libraries
 
@@ -292,6 +292,181 @@ constexpr EStatus sprite_key(
 | lo bits 31..0 | `entity_generation` |
 
 `sprite_key` packs one sprite. The pass comes from `sort_pass(blend)`. The layer is `sprite.layer`. The pipeline index is the argument. The material index is `sprite.material.index`. The entity fields are `sprite.entity_index` and `sprite.entity_generation`. It checks, in order: a blend other than `Opaque`, `Alpha`, or `Premultiplied` is `InvalidArgument`; `sprite.layer > 255` is `InvalidArgument`; `pipeline_index > 65535` is `InvalidArgument`. On failure `out` is unchanged. Two sprites that share a pass, a layer, a pipeline, and a material index order by entity index, then generation.
+
+## Command type
+
+`include/rf/core/ECommandType.hpp`
+
+```cpp
+enum class ECommandType : std::uint8_t
+{
+    Clear = 1,
+    SetCamera,
+    DrawSprites,
+};
+```
+
+`Clear` is 1, `SetCamera` is 2, and `DrawSprites` is 3.
+
+## Draw command
+
+`include/rf/core/draw_sprites_command.hpp`
+
+```cpp
+struct DrawSpritesCommand
+{
+    SortKey sort_key;
+    PipelineHandle pipeline;
+    MaterialHandle material;
+    std::uint32_t first_instance;
+    std::uint32_t instance_count;
+};
+```
+
+There are no default member initializers. Value-initialization zeroes the record. The record is trivially copyable and trivially destructible.
+
+## Build stats
+
+`include/rf/core/build_stats.hpp`
+
+```cpp
+struct BuildStats
+{
+    std::uint32_t sprite_count;
+    std::uint32_t batch_count;
+    std::uint32_t clipped_lights;
+    std::uint32_t ranges_used;
+};
+```
+
+There are no default member initializers. Value-initialization zeroes the record. The record is trivially copyable and trivially destructible. `ranges_used` is a debug counter. `command_hash` does not read it.
+
+## GPU sprite instance
+
+`include/rf/core/gpu_sprite_instance.hpp`
+
+```cpp
+struct GpuSpriteInstance
+{
+    float world_xx;
+    float world_xy;
+    float world_tx;
+    float world_yx;
+    float world_yy;
+    float world_ty;
+    float u0;
+    float v0;
+    float u1;
+    float v1;
+    float color_r;
+    float color_g;
+    float color_b;
+    float color_a;
+    float normal_scale;
+    float pad0;
+    float pad1;
+    float pad2;
+    float pad3;
+    float pad4;
+};
+```
+
+There are no default member initializers. Value-initialization zeroes the record. The record is trivially copyable and trivially destructible. It is 20 floats, 80 bytes. `normal_scale` written by `build_commands` is `+1`. Each pad it writes is `+0`.
+
+## Command stream
+
+`include/rf/core/command_stream.hpp`
+
+```cpp
+struct CommandStream
+{
+    float clear_r;
+    float clear_g;
+    float clear_b;
+    float clear_a;
+    CameraMatrices camera;
+    DrawSpritesCommand* draws;
+    std::uint32_t draw_count;
+    std::uint32_t draw_capacity;
+    GpuSpriteInstance* instances;
+    std::uint32_t instance_count;
+    std::uint32_t instance_capacity;
+    BuildStats stats;
+
+    std::uint64_t command_hash() const;
+};
+```
+
+The header includes `camera_matrices.hpp` and `build_stats.hpp` and forward-declares `DrawSpritesCommand` and `GpuSpriteInstance`. There are no default member initializers. Value-initialization zeroes every field. The record is trivially copyable and trivially destructible. `command_hash` reads the stream. It does not build one and it does not allocate. `draw_count == 0` does not read `draws`. `instance_count == 0` does not read `instances`.
+
+`command_hash` is FNV-1a 64. Offset basis `14695981039346656037`. Prime `1099511628211`. `-0` becomes `+0` as a float is appended. Every other float is its IEEE-754 bits. Integers are little-endian. The type byte is not padded.
+
+1. `u32` `stats.sprite_count`, `u32` `stats.batch_count`, `u32` `stats.clipped_lights`.
+2. `u32` command count, which is `2 + draw_count`.
+3. `u8` `ECommandType::Clear`, then `clear_r`, `clear_g`, `clear_b`, `clear_a`.
+4. `u8` `ECommandType::SetCamera`, then `camera.clip[0]` through `camera.clip[15]`.
+5. Each draw: `u8` `ECommandType::DrawSprites`, then `sort_key.value` as `u64`, `pipeline.index`, `pipeline.generation`, `material.index`, `material.generation`, `first_instance`, `instance_count`.
+6. `u32` `instance_count`, then each instance field in declaration order.
+
+`ranges_used`, the capacities, and the pointers are not hashed.
+
+## Build description
+
+`include/rf/core/build_desc.hpp`
+
+```cpp
+struct BuildDesc
+{
+    std::uint32_t thread_count;
+};
+```
+
+There is no default member initializer. Value-initialization stores `0`. The record is trivially copyable and trivially destructible.
+
+## Command build
+
+`include/rf/core/build_commands.hpp`
+
+```cpp
+EStatus build_commands(const RenderScene& scene, const BuildDesc& desc, CommandStream& out);
+```
+
+The header includes `EStatus.hpp` and forward-declares `RenderScene`, `BuildDesc`, and `CommandStream`. The function does not throw. On failure `out` is unchanged. `thread_count == 1` does not spawn a thread. `thread_count == 0` is `InvalidArgument`. `thread_count > 1` is `Unsupported` and does not read the scene. The parameter is the one a later parallel build replaces that `Unsupported` with. `ranges_used` is `0` when `sprite_count == 0` and `1` when `sprite_count > 0`.
+
+Checks, in order:
+
+1. `thread_count == 0` is `InvalidArgument`.
+2. `thread_count != 1` is `Unsupported`.
+3. `sprite_count > sprite_capacity` is `InvalidArgument`.
+4. `sprite_count > 0` and `sprites == nullptr` is `InvalidArgument`.
+5. `material_count > material_capacity` is `InvalidArgument`.
+6. `material_count > 0` and `materials == nullptr` is `InvalidArgument`.
+7. For each sprite: a non-finite float (`x`, `y`, `rotation`, `scale_x`, `scale_y`, `width`, `height`, `uv_rect[0..3]`, `color[0..3]`) is `InvalidArgument`; `material.index >= material_count` or `material.generation != 1` is `StaleHandle`; the material blend selects pipeline `0` (`Opaque`), `1` (`Alpha`), or `2` (`Premultiplied`); `sprite_key` then rejects a bad blend or `layer > 255` with `InvalidArgument`; `material.index > 65535` is `OutOfCapacity`. `65535` fits.
+8. A non-finite camera float (`center_x`, `center_y`, `half_extent_y`, `aspect`, `clear_r`, `clear_g`, `clear_b`, `clear_a`) is `InvalidArgument`.
+9. `camera_matrices` failure returns that status. The matrix is a temporary.
+10. A non-finite temporary `clip` element is `InvalidArgument`.
+11. `sprite_count > instance_capacity` is `OutOfCapacity`.
+12. `sprite_count > 0` and `instances == nullptr` is `InvalidArgument`.
+13. Sort storage cannot be allocated is `OutOfMemory`.
+14. More than `65536` batches is `OutOfCapacity`. Sequences `0` through `65535` fit.
+15. Batch count greater than `draw_capacity` is `OutOfCapacity`. Zero draws with `draw_capacity == 0` succeeds.
+16. A positive batch count and `draws == nullptr` is `InvalidArgument`.
+17. A non-finite evaluated instance field is `InvalidArgument`.
+
+Sprites are ordered with `std::stable_sort` on `SpriteKey::operator<`. Equal keys keep input order. The temporary sort block is `malloc`'d after the checks that do not need it and freed before return. The draw and instance arrays are the caller's. A batch is a maximal run of equal sprite-key `hi` words. One draw per run. `pipeline` is `PipelineHandle{pipeline_index, 1}`. `material` is the first sprite's handle. `first_instance` starts at `0`. The sequence is the draw index. Instances use this matrix, then store `-0` as `+0`:
+
+```
+xx = scale_x * width * cos(rotation)
+xy = -scale_y * height * sin(rotation)
+tx = x
+yx = scale_x * width * sin(rotation)
+yy = scale_y * height * cos(rotation)
+ty = y
+```
+
+Clear color and the clip matrix store `-0` as `+0` too. `stats.sprite_count` is the scene sprite count. `stats.batch_count` is the draw count. `stats.clipped_lights` is `0`. Counts are replaced. Capacities are not modified. A second build of the same scene writes the same bytes and the same hash.
+
+The empty scene is `sprite_count == 0`, `material_count == 0`, and a camera `camera_matrices` accepts: center `(0, 0)`, `half_extent_y == 1`, `aspect == 1`, viewport extent `(1, 1)`, clear `(0, 0, 0, 0)`. It returns `Ok`, no draws, `ranges_used == 0`, and stored `clip[12]` and `clip[13]` are `+0`. A default scene is `InvalidArgument` because `aspect == 0`. Two empty builds hash equal.
 
 ## Version
 

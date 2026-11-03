@@ -51,24 +51,17 @@ target_link_libraries(Rendering.ECS PUBLIC Rendering.Core)
 target_link_libraries(Rendering.Backend.OpenGL PUBLIC Rendering.Core)
 
 # Pin a739570b36535030a8b6eadec13f26767a5c1464. The alias is created by that
-# project's CMakeLists. A missing checkout still configures this skeleton.
+# project's CMakeLists. A missing checkout fails configure.
 set(RF_ECS_FRAMEWORK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ECSFramework")
-if(EXISTS "${RF_ECS_FRAMEWORK_DIR}/CMakeLists.txt")
-    set(ECS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(ECS_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-    set(ECS_BUILD_CODEGEN OFF CACHE BOOL "" FORCE)
-    set(ECS_BUILD_BENCH OFF CACHE BOOL "" FORCE)
-    add_subdirectory("${RF_ECS_FRAMEWORK_DIR}" "${CMAKE_BINARY_DIR}/third_party/ECSFramework")
-    if(NOT TARGET ECSFramework::ECSFramework)
-        message(FATAL_ERROR "third_party/ECSFramework did not define ECSFramework::ECSFramework")
-    endif()
-    target_link_libraries(Rendering.ECS PUBLIC ECSFramework::ECSFramework)
-else()
-    message(STATUS
-        "ECSFramework is not checked out at third_party/ECSFramework "
-        "(gitlink a739570b36535030a8b6eadec13f26767a5c1464). "
-        "Rendering.ECS links only Rendering.Core until the checkout exists.")
+set(ECS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(ECS_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(ECS_BUILD_CODEGEN OFF CACHE BOOL "" FORCE)
+set(ECS_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+add_subdirectory("${RF_ECS_FRAMEWORK_DIR}" "${CMAKE_BINARY_DIR}/third_party/ECSFramework")
+if(NOT TARGET ECSFramework::ECSFramework)
+    message(FATAL_ERROR "third_party/ECSFramework did not define ECSFramework::ECSFramework")
 endif()
+target_link_libraries(Rendering.ECS PUBLIC ECSFramework::ECSFramework)
 
 option(RF_BUILD_TESTS "Build unit tests" ${PROJECT_IS_TOP_LEVEL})
 if(RF_BUILD_TESTS)

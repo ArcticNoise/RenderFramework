@@ -1,4 +1,3 @@
-
 ---
 Language: Cpp
 BasedOnStyle: LLVM
@@ -65,5 +64,3 @@ PenaltyReturnTypeOnItsOwnLine: 200
 KeepEmptyLinesAtTheStartOfBlocks: false
 MaxEmptyLinesToKeep: 1
 ...
-
-

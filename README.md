@@ -36,7 +36,7 @@ Public headers are under `include/rf/`. `include/rf/rf.hpp` includes them.
 git submodule update --init third_party/ECSFramework
 ```
 
-CMake calls `add_subdirectory(third_party/ECSFramework)` and links `ECSFramework::ECSFramework` (static by default). If that directory has no `CMakeLists.txt`, configure still succeeds and `Rendering.ECS` links only `Rendering.Core`.
+CMake always calls `add_subdirectory(third_party/ECSFramework)` and links `Rendering.ECS` to `ECSFramework::ECSFramework` (static by default). Configure fails when that checkout is missing.
 
 `.grok/skills/ecs-framework/SKILL.md` is a symlink to the skill inside that submodule. On Windows, clone with symlinks enabled (`core.symlinks=true`).
 

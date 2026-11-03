@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """Check C++ style rules that clang-format 18 does not fully enforce.
 
@@ -978,5 +977,3 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
-
-

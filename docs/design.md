@@ -236,9 +236,36 @@ struct CameraMatrices
 {
     float clip[16];
 };
+
+EStatus camera_matrices(const Camera& camera, CameraMatrices& out);
 ```
 
-World and window are y-up. `aspect` is width divided by height. `half_extent_y` is half the visible world height. The orthographic matrix is column-major, 16 floats, computed by `camera_matrices(const Camera&)`. A zero `aspect`, a zero `half_extent_y`, or a zero viewport extent is `InvalidArgument`. `Camera` and `camera_matrices` are the camera-matrix task. They are not part of material and sprite storage.
+World and window are y-up. `aspect` is width divided by height. `half_extent_y` is half the visible world height. The orthographic matrix is column-major, 16 floats. `camera_matrices` returns `EStatus` and does not throw. On failure `out` is unchanged.
+
+Checks, in order:
+
+1. `aspect == 0` is `InvalidArgument`. `-0` compares equal to `0`.
+2. `half_extent_y == 0` is `InvalidArgument`.
+3. `viewport_width == 0` or `viewport_height == 0` is `InvalidArgument`. `viewport_x` and `viewport_y` may be `0`.
+
+A negative `aspect` or a negative `half_extent_y` is valid. A negative `aspect` flips index 0. A negative `half_extent_y` flips index 5 and also index 0, because `half_x` is the product. The viewport origin, a non-zero viewport extent, and `clear_*` are not matrix terms. The extent is still checked so a camera that covers no pixels is rejected.
+
+On success every element is written. `half_x` is the product `half_extent_y * aspect`. The stored values are the IEEE-754 results of these straight-line expressions, on the calling thread:
+
+| Index | Expression |
+| --- | --- |
+| 0 | `1 / half_x` |
+| 5 | `1 / half_extent_y` |
+| 10 | `-1` |
+| 12 | `-center_x / half_x` |
+| 13 | `-center_y / half_extent_y` |
+| 15 | `1` |
+
+Every other index is `+0`. Column 0 is indices 0..3, column 1 is 4..7, column 2 is 8..11, and column 3 is 12..15. Index 10 is the OpenGL clip `m22` for near `-1` and far `1` (`-2 / (far - near) == -1`). Index 14 stays `+0`. There is no y flip: world and window are both y-up. Translation sits at indices 12 and 13, which is what makes the matrix column-major rather than row-major.
+
+For center `(0, 0)`, `half_extent_y == 1`, `aspect == 1`, and any non-zero viewport extent, the bits are `+1` at indices 0, 5, and 15, `-1` at index 10, `-0` at indices 12 and 13, and `+0` everywhere else. The translation terms are `-0` because negating a `+0` center produces `-0`, and dividing that `-0` by a positive `half_x` or `half_extent_y` keeps the sign. A second call with the same `Camera` writes the same 16 bits. The function does not allocate.
+
+`Camera` and `CameraMatrices` are trivially copyable and trivially destructible. Neither aggregate has default member initializers. Value-initialization zeroes every field. `RenderScene::camera` is value-initialized, so a default scene has a zero camera. `fill_materials` and `fill_sprites` do not read or write `camera`.
 
 ## Scene and commands
 
@@ -247,6 +274,7 @@ World and window are y-up. `aspect` is width divided by height. `half_extent_y` 
 ```cpp
 struct RenderScene
 {
+    Camera camera{};
     SpriteInstance* sprites = nullptr;
     std::uint32_t sprite_count = 0;
     std::uint32_t sprite_capacity = 0;
@@ -264,9 +292,9 @@ EStatus fill_materials(
 EStatus fill_sprites(RenderScene& scene, const SpriteInstance* source, std::uint32_t count);
 ```
 
-The caller owns the storage. A default scene is empty: null arrays and zero counts. Core does not allocate the scene. `fill_materials` and `fill_sprites` write into the arrays the caller provided and do not call `operator new` or `malloc`, and do not use a container that grows. `build_commands` reads the scene and does not retain the pointers. `MaterialDesc`, `SpriteInstance`, and `RenderScene` are trivially copyable and trivially destructible.
+The caller owns the storage. A default scene is empty: a zero camera, null arrays, and zero counts. Core does not allocate the scene. `fill_materials` and `fill_sprites` write into the arrays the caller provided and do not call `operator new` or `malloc`, and do not use a container that grows. `build_commands` reads the scene and does not retain the pointers. `MaterialDesc`, `SpriteInstance`, and `RenderScene` are trivially copyable and trivially destructible.
 
-`Camera camera` is not a member yet. The camera-matrix task inserts it as the first member. `Light* lights`, `light_count`, and `light_capacity` are not members yet. They are inserted between the sprite span and the material span when `Light` is added. Those fields are omitted so this storage does not take on that task or that record.
+`Camera camera` is the first member, value-initialized. `Light* lights`, `light_count`, and `light_capacity` are not members yet. They are inserted between the sprite span and the material span when `Light` is added. Those fields are omitted so this storage does not take on that record.
 
 On failure, both functions leave `sprite_count` or `material_count`, the destination prefix, and `handles` unchanged. The source range and the destination prefix must not overlap.
 
@@ -819,6 +847,7 @@ Proposed caps, used by those budgets: 256 lights, 16 lights per tile, 4 directio
 - `ecs::Entity` tie-break fields are `index` then `generation`. `is_null()` is `index == 0`. Index 0 is never issued. The first generation of an index is 0. `kNullEntity` is `{0, 0}`.
 - The caller owns `RenderScene` and `CommandStream` storage.
 - Pivot is the sprite center. World and window are y-up.
+- The orthographic clip matrix is column-major, y-up, near `-1`, far `1` (`clip[10] == -1`). A non-zero viewport extent is validated and is not a matrix term. `camera_matrices` returns `EStatus` and writes `CameraMatrices`.
 - `command_hash` is FNV-1a 64 over the canonical stream, on the calling thread. It does not call `World::state_hash()`.
 - ECSFramework pin `a739570b36535030a8b6eadec13f26767a5c1464`, target `ECSFramework::ECSFramework`, via `add_subdirectory`. `Rendering.ECS` always links that alias.
 - `SceneBinding` stays, as a singleton, and is listed in `ExtractSprites`'s `Reads`. `singleton<T>()` returns `const T*`. `SystemContext` has no caller pointer.

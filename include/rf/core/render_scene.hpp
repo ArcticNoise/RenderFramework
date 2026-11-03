@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <rf/core/EStatus.hpp>
+#include <rf/core/camera.hpp>
 
 namespace rf::core
 {
@@ -11,6 +12,7 @@ namespace rf::core
 
     struct RenderScene
     {
+        Camera camera{};
         SpriteInstance* sprites = nullptr;
         std::uint32_t sprite_count = 0;
         std::uint32_t sprite_capacity = 0;

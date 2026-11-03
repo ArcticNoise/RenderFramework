@@ -37,7 +37,10 @@ else()
             -fno-fast-math)
 endif()
 
-add_library(Rendering.Core STATIC src/core/module_info.cpp src/core/render_scene.cpp)
+add_library(Rendering.Core STATIC
+    src/core/module_info.cpp
+    src/core/render_scene.cpp
+    src/core/camera_matrices.cpp)
 add_library(Rendering.ECS STATIC src/ecs/module_info.cpp)
 add_library(Rendering.Backend.OpenGL STATIC src/gl/module_info.cpp)
 

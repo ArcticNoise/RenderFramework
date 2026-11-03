@@ -1,4 +1,5 @@
 #include "generated/gl_functions.hpp"
+#include "gl_device_slots.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -60,19 +61,6 @@ namespace
     constexpr rf::gl::GLenum k_back = 0x0405;
     constexpr rf::gl::GLenum k_color_attachment0 = 0x8CE0;
     constexpr rf::gl::GLint k_gl_true = 1;
-
-    constexpr const char* k_builtin_vertex = "#version 410 core\n"
-                                             "void main()\n"
-                                             "{\n"
-                                             "    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n"
-                                             "}\n";
-
-    constexpr const char* k_builtin_fragment = "#version 410 core\n"
-                                               "layout(location = 0) out vec4 rf_color;\n"
-                                               "void main()\n"
-                                               "{\n"
-                                               "    rf_color = vec4(1.0, 1.0, 1.0, 1.0);\n"
-                                               "}\n";
 
     void bump_generation(std::uint32_t& generation)
     {
@@ -290,44 +278,6 @@ namespace
     }
 } // namespace
 
-namespace rf::gl
-{
-    struct GlDevice::TextureSlot
-    {
-        std::uint32_t generation;
-        std::uint32_t name;
-        std::uint32_t width;
-        std::uint32_t height;
-        std::uint8_t format;
-        std::uint8_t live;
-    };
-
-    struct GlDevice::BufferSlot
-    {
-        std::uint32_t generation;
-        std::uint32_t name;
-        std::uint32_t size_bytes;
-        std::uint8_t use;
-        std::uint8_t live;
-    };
-
-    struct GlDevice::PipelineSlot
-    {
-        std::uint32_t generation;
-        std::uint32_t name;
-        std::uint8_t blend;
-        std::uint8_t live;
-    };
-
-    struct GlDevice::PendingGpu
-    {
-        std::uint32_t index;
-        std::uint32_t generation;
-        std::uint32_t name;
-        std::uint8_t kind;
-    };
-} // namespace rf::gl
-
 namespace
 {
     template <typename Slot>
@@ -535,6 +485,7 @@ namespace rf::gl
 
     GlDevice::~GlDevice()
     {
+        release_draw_objects();
         bool touched = false;
 
         if (textures_ != nullptr)
@@ -671,6 +622,8 @@ namespace rf::gl
         pipeline_capacity_ = desc.pipeline_capacity;
         pipeline_next_ = 0;
         pipeline_free_count_ = 0;
+        frames_in_flight_ = desc.frames_in_flight;
+        instance_capacity_ = desc.instance_capacity;
         inited_ = true;
         return rf::core::EStatus::Ok;
     }
@@ -1129,7 +1082,7 @@ namespace rf::gl
     rf::core::EStatus GlDevice::create_pipeline(const rf::core::PipelineDesc& desc,
                                                 rf::core::PipelineHandle& out)
     {
-        return create_pipeline(desc, k_builtin_vertex, k_builtin_fragment, out);
+        return create_pipeline(desc, sprite_vertex(), sprite_fragment(), out);
     }
 
     rf::core::EStatus GlDevice::create_pipeline(const rf::core::PipelineDesc& desc,
@@ -1246,12 +1199,34 @@ namespace rf::gl
 
         if (stream.draw_count > 0)
         {
-            return rf::core::EStatus::Unsupported;
+            const rf::core::EStatus draws = validate_draws(stream);
+
+            if (draws != rf::core::EStatus::Ok)
+            {
+                return draws;
+            }
         }
 
-        if (!clear_procs())
+        if (!clear_procs() || (stream.draw_count > 0 && !draw_procs()))
         {
             return rf::core::EStatus::BackendFailure;
+        }
+
+        if (stream.draw_count > 0)
+        {
+            const rf::core::EStatus ready = ensure_draw_objects();
+
+            if (ready != rf::core::EStatus::Ok)
+            {
+                return ready;
+            }
+
+            const rf::core::EStatus programs = check_draw_programs(stream);
+
+            if (programs != rf::core::EStatus::Ok)
+            {
+                return programs;
+            }
         }
 
         take_errors();
@@ -1280,6 +1255,11 @@ namespace rf::gl
         if (failed || restore_failed)
         {
             return rf::core::EStatus::BackendFailure;
+        }
+
+        if (stream.draw_count > 0)
+        {
+            return execute_draws(stream);
         }
 
         return rf::core::EStatus::Ok;

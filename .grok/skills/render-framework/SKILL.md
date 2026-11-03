@@ -7,7 +7,7 @@ description: Public API of the rf render framework. Read this before including h
 
 C++20 static libraries. Namespace root `rf`. Public headers are only under `include/rf/`. The umbrella is `include/rf/rf.hpp`.
 
-This document matches the `rf` headers. Lights are specified in `docs/design.md` and are not in the `rf` headers yet. The GL loader is not a public header; it is described below and lives in `src/gl/generated/`. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, ECS extraction, the platform window and offscreen GL context, and the device seam with `GlDevice` below are. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
+This document matches the `rf` headers. The GL loader is not a public header; it is described below and lives in `src/gl/generated/`. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, ECS extraction, the platform window and offscreen GL context, and the device seam with `GlDevice` below are. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
 
 ## Libraries
 
@@ -124,6 +124,47 @@ struct SpriteInstance
 ```
 
 A default sprite is zeroed, including an empty material and tie-break `{0, 0}`. The pivot is the center. `width` and `height` are world units before scale. `rotation` is radians, counterclockwise, y-up. `uv_rect` is `u0, v0, u1, v1`. `color` is a linear RGBA multiplier. `entity_index` and `entity_generation` are the tie-break. The record is trivially copyable and trivially destructible.
+
+## Light type
+
+`include/rf/core/ELightType.hpp`
+
+```cpp
+enum class ELightType : std::uint8_t
+{
+    Ambient = 1,
+    Directional,
+    Point,
+    Spot,
+};
+```
+
+`Ambient` is 1, `Directional` is 2, `Point` is 3, and `Spot` is 4. Zero is not a named type.
+
+## Light
+
+`include/rf/core/light.hpp`
+
+```cpp
+struct Light
+{
+    ELightType type;
+    float position_x;
+    float position_y;
+    float direction_x;
+    float direction_y;
+    float color_r;
+    float color_g;
+    float color_b;
+    float intensity;
+    float range;
+    float inner_angle;
+    float outer_angle;
+    std::uint32_t tie;
+};
+```
+
+There are no default member initializers. Value-initialization zeroes every field, including a type of `0`. The record is trivially copyable and trivially destructible. Angles are radians. `direction_*` is the direction light travels. `build_commands` does not read lights yet. `GlDevice::submit` does, for a shaded draw.
 
 ## Camera
 
@@ -392,12 +433,22 @@ struct CommandStream
     std::uint32_t instance_count;
     std::uint32_t instance_capacity;
     BuildStats stats;
+    std::uint32_t viewport_x;
+    std::uint32_t viewport_y;
+    std::uint32_t viewport_width;
+    std::uint32_t viewport_height;
+    const MaterialDesc* materials;
+    std::uint32_t material_count;
+    const Light* lights;
+    std::uint32_t light_count;
 
     std::uint64_t command_hash() const;
 };
 ```
 
-The header includes `camera_matrices.hpp` and `build_stats.hpp` and forward-declares `DrawSpritesCommand` and `GpuSpriteInstance`. There are no default member initializers. Value-initialization zeroes every field. The record is trivially copyable and trivially destructible. `command_hash` reads the stream. It does not build one and it does not allocate. `draw_count == 0` does not read `draws`. `instance_count == 0` does not read `instances`.
+The header includes `camera_matrices.hpp` and `build_stats.hpp` and forward-declares `DrawSpritesCommand`, `GpuSpriteInstance`, `MaterialDesc`, and `Light`. There are no default member initializers. Value-initialization zeroes every field. The record is trivially copyable and trivially destructible. `command_hash` reads the stream. It does not build one and it does not allocate. `draw_count == 0` does not read `draws`, `instances`, `materials`, `lights`, or the viewport. `instance_count == 0` does not read `instances`.
+
+`viewport_*` is the shaded-draw rectangle, lower left, y-up, in pixels. `materials` is the table a draw's material handle indexes. `lights` is the forward-light list. `build_commands` copies the viewport from the camera and leaves the material and light fields unchanged. None of those eight fields is hashed.
 
 `command_hash` is FNV-1a 64. Offset basis `14695981039346656037`. Prime `1099511628211`. `-0` becomes `+0` as a float is appended. Every other float is its IEEE-754 bits. Integers are little-endian. The type byte is not padded.
 
@@ -408,7 +459,7 @@ The header includes `camera_matrices.hpp` and `build_stats.hpp` and forward-decl
 5. Each draw: `u8` `ECommandType::DrawSprites`, then `sort_key.value` as `u64`, `pipeline.index`, `pipeline.generation`, `material.index`, `material.generation`, `first_instance`, `instance_count`.
 6. `u32` `instance_count`, then each instance field in declaration order.
 
-`ranges_used`, the capacities, and the pointers are not hashed.
+`ranges_used`, the capacities, the pointers, `viewport_*`, `material_count`, and `light_count` are not hashed.
 
 ## Build description
 
@@ -954,7 +1005,7 @@ protected:
 
 The header includes `EStatus.hpp` and the three GPU handle headers. It forward-declares `TextureDesc`, `TextureUpload`, `BufferDesc`, `PipelineDesc`, and `CommandStream`. Copy is deleted. `~Device` is defined in a Core `.cpp`. No `dynamic_cast`. No RTTI. Core tests do not subclass `Device`.
 
-`submit` is the seam for a clear, camera uniforms, and one instanced draw per `DrawSprites`. `GlDevice::submit` writes the clear into the framebuffer the caller has bound. A positive `draw_count` is `Unsupported`. The checks are in the `GlDevice` section.
+`submit` is the seam for a clear, camera uniforms, and one instanced draw per `DrawSprites`. `GlDevice::submit` writes the clear into the framebuffer the caller has bound, then draws when `draw_count > 0`. The checks are in the `GlDevice` section.
 
 ### GL device description
 
@@ -1089,7 +1140,7 @@ Storage is allocated with a null data pointer. The previous binding for that tar
 5. A null loader pointer is `BackendFailure`.
 6. A shader name of 0, a compile failure, a program name of 0, or a link failure is `BackendFailure`.
 
-On success the GL name is a program object. The shaders are detached and deleted. The program stays. The blend is stored and `glBlendFunc` is not called. The builtin source is a 4.1 core vertex shader that writes `gl_Position` and a fragment shader that writes a constant color. All three blends use that source. The lighting shader is a later task.
+On success the GL name is a program object. The shaders are detached and deleted. The program stays. The blend is stored and `glBlendFunc` is not called at create. The builtin source is a 4.1 core forward shader: a center-pivot y-up unit quad, one instanced triangle strip, albedo on unit 0, normal on unit 1. An empty albedo samples a device-owned white texel. A missing normal is rejected by `submit`. Lighting is Lambertian in linear color for ambient, directional, point, and spot lights. `direction` is the direction light travels. At most one ambient, 4 directional lights, and 16 point or spot lights. The pipeline blend selects opaque, straight alpha, or premultiplied at the draw. A linear framebuffer is sRGB-encoded in the shader. An sRGB framebuffer is written linear with `GL_FRAMEBUFFER_SRGB`. All three blends use that source.
 
 `destroy_texture`, `destroy_buffer`, and `destroy_pipeline` check, in order.
 
@@ -1106,9 +1157,11 @@ On success the GL name is a program object. The shaders are detached and deleted
 
 1. Not initialized is `InvalidArgument`. The stream is not read. GL is not called.
 2. A non-finite clear channel, in the order `clear_r`, `clear_g`, `clear_b`, `clear_a`, is `InvalidArgument`. GL is not called.
-3. `draw_count > 0` is `Unsupported`. Draws and instances are not read. GL is not called. Camera uniforms and instanced draws are a later task.
+3. `draw_count > 0` checks the shaded draw before GL. A null `draws`, a zero viewport, a non-finite clip element, a bad light, a null material or instance pointer, a draw range that does not fit, or a non-finite instance is `InvalidArgument`. A second ambient is `InvalidArgument`. A fifth directional, or a seventeenth point or spot, is `OutOfCapacity`. A material handle whose generation is not `1`, a texture that is not live, or a pipeline that is not live is `StaleHandle`. `normal.generation == 0` is `InvalidArgument`. No open frame is `InvalidArgument`. `instance_count` above the device capacity is `OutOfCapacity`. `draw_count == 0` does not read those fields.
 4. A null loader pointer this call needs is `BackendFailure`. GL is not called.
-5. A GL call fails is `BackendFailure`.
+5. Creating the quad, the instance buffers, or the white albedo fails as `BackendFailure` and leaves the framebuffer unchanged.
+6. The clear runs. A GL failure is `BackendFailure`.
+7. Each draw then runs. A GL failure is `BackendFailure`. The clear may already be stored. `submit` does not modify the stream.
 
 A return before any GL call leaves the bound framebuffer unchanged and does not drain `glGetError`. On success the flag is clear. The clear target is the draw framebuffer the caller bound. Scissor, dither, and `GL_FRAMEBUFFER_SRGB` are disabled for the clear, the color mask is set to all true, and those four are restored. An 8-bit channel is `round(clamp(c, 0, 1) * 255)` with ties to even. `-0` stores `0`. Draw and read buffers are left aimed at the cleared buffer: `GL_COLOR_ATTACHMENT0` for a framebuffer object, otherwise `GL_BACK` when `GL_DOUBLEBUFFER` is true and `GL_FRONT` when it is not. `glClear` uses the color bit only. The committed clear golden is exact on any renderer; the 1-level shaded tolerance does not apply.
 

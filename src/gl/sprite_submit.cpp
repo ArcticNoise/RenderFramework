@@ -1,0 +1,1207 @@
+#include "generated/gl_functions.hpp"
+#include "gl_device_slots.hpp"
+
+#include <cstdint>
+#include <limits>
+#include <rf/core/EBlendMode.hpp>
+#include <rf/core/ELightType.hpp>
+#include <rf/core/EStatus.hpp>
+#include <rf/core/command_stream.hpp>
+#include <rf/core/draw_sprites_command.hpp>
+#include <rf/core/gpu_sprite_instance.hpp>
+#include <rf/core/light.hpp>
+#include <rf/core/material_desc.hpp>
+#include <rf/gl/gl_device.hpp>
+
+namespace
+{
+    constexpr std::uint32_t k_instance_stride = 80;
+    constexpr std::uint32_t k_max_directional = 4;
+    constexpr std::uint32_t k_max_point = 16;
+    constexpr rf::gl::GLenum k_float = 0x1406;
+    constexpr rf::gl::GLenum k_triangle_strip = 0x0005;
+    constexpr rf::gl::GLenum k_blend = 0x0BE2;
+    constexpr rf::gl::GLenum k_src_alpha = 0x0302;
+    constexpr rf::gl::GLenum k_one_minus_src_alpha = 0x0303;
+    constexpr rf::gl::GLenum k_one = 1;
+    constexpr rf::gl::GLenum k_depth_test = 0x0B71;
+    constexpr rf::gl::GLenum k_cull_face = 0x0B44;
+    constexpr rf::gl::GLenum k_scissor_test = 0x0C11;
+    constexpr rf::gl::GLenum k_dither = 0x0BD0;
+    constexpr rf::gl::GLenum k_framebuffer_srgb = 0x8DB9;
+    constexpr rf::gl::GLenum k_color_writemask = 0x0C23;
+    constexpr rf::gl::GLenum k_viewport = 0x0BA2;
+    constexpr rf::gl::GLenum k_current_program = 0x8B8D;
+    constexpr rf::gl::GLenum k_vertex_array_binding = 0x85B5;
+    constexpr rf::gl::GLenum k_active_texture = 0x84E0;
+    constexpr rf::gl::GLenum k_texture0 = 0x84C0;
+    constexpr rf::gl::GLenum k_texture_2d = 0x0DE1;
+    constexpr rf::gl::GLenum k_texture_binding_2d = 0x8069;
+    constexpr rf::gl::GLenum k_array_buffer = 0x8892;
+    constexpr rf::gl::GLenum k_array_buffer_binding = 0x8894;
+    constexpr rf::gl::GLenum k_dynamic_draw = 0x88E8;
+    constexpr rf::gl::GLenum k_rgba = 0x1908;
+    constexpr rf::gl::GLenum k_unsigned_byte = 0x1401;
+    constexpr rf::gl::GLenum k_rgba8 = 0x8058;
+    constexpr rf::gl::GLenum k_texture_min_filter = 0x2801;
+    constexpr rf::gl::GLenum k_texture_mag_filter = 0x2800;
+    constexpr rf::gl::GLenum k_texture_wrap_s = 0x2802;
+    constexpr rf::gl::GLenum k_texture_wrap_t = 0x2803;
+    constexpr rf::gl::GLenum k_nearest = 0x2600;
+    constexpr rf::gl::GLenum k_clamp_to_edge = 0x812F;
+    constexpr rf::gl::GLenum k_draw_buffer = 0x0C01;
+    constexpr rf::gl::GLenum k_draw_framebuffer = 0x8CA9;
+    constexpr rf::gl::GLenum k_color_encoding = 0x8210;
+    constexpr rf::gl::GLenum k_srgb = 0x8C40;
+    constexpr rf::gl::GLenum k_blend_src_rgb = 0x80C9;
+    constexpr rf::gl::GLenum k_blend_dst_rgb = 0x80C8;
+    constexpr rf::gl::GLenum k_blend_src_alpha = 0x80CB;
+    constexpr rf::gl::GLenum k_blend_dst_alpha = 0x80CA;
+
+    static_assert(sizeof(rf::core::GpuSpriteInstance) == k_instance_stride);
+
+    bool finite_channel(float value)
+    {
+        const float inf = std::numeric_limits<float>::infinity();
+        return value == value && value != inf && value != -inf;
+    }
+
+    bool drain_errors()
+    {
+        if (rf::gl::glGetError == nullptr)
+        {
+            return false;
+        }
+
+        bool failed = false;
+
+        for (;;)
+        {
+            const rf::gl::GLenum error = rf::gl::glGetError();
+
+            if (error == 0)
+            {
+                break;
+            }
+
+            failed = true;
+        }
+
+        return failed;
+    }
+
+    void set_cap(rf::gl::GLenum cap, rf::gl::GLboolean enabled)
+    {
+        if (enabled != 0)
+        {
+            rf::gl::glEnable(cap);
+        }
+        else
+        {
+            rf::gl::glDisable(cap);
+        }
+    }
+
+    bool fits_int(std::uint32_t value)
+    {
+        return value <= static_cast<std::uint32_t>(std::numeric_limits<int>::max());
+    }
+
+    rf::core::EStatus check_light(const rf::core::Light& light,
+                                  std::uint32_t& ambient,
+                                  std::uint32_t& directional,
+                                  std::uint32_t& points)
+    {
+        const rf::core::ELightType type = light.type;
+
+        if (type != rf::core::ELightType::Ambient && type != rf::core::ELightType::Directional &&
+            type != rf::core::ELightType::Point && type != rf::core::ELightType::Spot)
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        const float fields[] = {
+            light.position_x,
+            light.position_y,
+            light.direction_x,
+            light.direction_y,
+            light.color_r,
+            light.color_g,
+            light.color_b,
+            light.intensity,
+            light.range,
+            light.inner_angle,
+            light.outer_angle,
+        };
+
+        for (const float value : fields)
+        {
+            if (!finite_channel(value))
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+        }
+
+        if (!finite_channel(light.color_r * light.intensity) ||
+            !finite_channel(light.color_g * light.intensity) ||
+            !finite_channel(light.color_b * light.intensity))
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        if (type == rf::core::ELightType::Directional || type == rf::core::ELightType::Spot)
+        {
+            if (light.direction_x * light.direction_x + light.direction_y * light.direction_y ==
+                0.0f)
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+        }
+
+        if (type == rf::core::ELightType::Point || type == rf::core::ELightType::Spot)
+        {
+            if (!(light.range > 0.0f))
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+        }
+
+        if (type == rf::core::ELightType::Spot)
+        {
+            if (light.inner_angle < 0.0f || light.outer_angle < light.inner_angle)
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+        }
+
+        if (type == rf::core::ELightType::Ambient)
+        {
+            ++ambient;
+
+            if (ambient > 1)
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+        }
+        else if (type == rf::core::ELightType::Directional)
+        {
+            ++directional;
+
+            if (directional > k_max_directional)
+            {
+                return rf::core::EStatus::OutOfCapacity;
+            }
+        }
+        else
+        {
+            ++points;
+
+            if (points > k_max_point)
+            {
+                return rf::core::EStatus::OutOfCapacity;
+            }
+        }
+
+        return rf::core::EStatus::Ok;
+    }
+
+    bool instance_finite(const rf::core::GpuSpriteInstance& instance)
+    {
+        const float fields[] = {
+            instance.world_xx, instance.world_xy, instance.world_tx,     instance.world_yx,
+            instance.world_yy, instance.world_ty, instance.u0,           instance.v0,
+            instance.u1,       instance.v1,       instance.color_r,      instance.color_g,
+            instance.color_b,  instance.color_a,  instance.normal_scale, instance.pad0,
+            instance.pad1,     instance.pad2,     instance.pad3,         instance.pad4,
+        };
+
+        for (const float value : fields)
+        {
+            if (!finite_channel(value))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    struct SpriteLocations
+    {
+        rf::gl::GLint clip = -1;
+        rf::gl::GLint albedo = -1;
+        rf::gl::GLint normal = -1;
+        rf::gl::GLint ambient = -1;
+        rf::gl::GLint directional_count = -1;
+        rf::gl::GLint directional_dir = -1;
+        rf::gl::GLint directional_color = -1;
+        rf::gl::GLint point_count = -1;
+        rf::gl::GLint point_pos = -1;
+        rf::gl::GLint point_color = -1;
+        rf::gl::GLint point_spot = -1;
+        rf::gl::GLint alpha_cutoff = -1;
+        rf::gl::GLint premultiply = -1;
+        rf::gl::GLint encode_srgb = -1;
+    };
+
+    bool fill_locations(rf::gl::GLuint program, SpriteLocations& out)
+    {
+        out.clip = rf::gl::glGetUniformLocation(program, "rf_clip");
+        out.albedo = rf::gl::glGetUniformLocation(program, "rf_albedo");
+        out.normal = rf::gl::glGetUniformLocation(program, "rf_normal");
+        out.ambient = rf::gl::glGetUniformLocation(program, "rf_ambient");
+        out.directional_count = rf::gl::glGetUniformLocation(program, "rf_directional_count");
+        out.directional_dir = rf::gl::glGetUniformLocation(program, "rf_directional_dir");
+        out.directional_color = rf::gl::glGetUniformLocation(program, "rf_directional_color");
+        out.point_count = rf::gl::glGetUniformLocation(program, "rf_point_count");
+        out.point_pos = rf::gl::glGetUniformLocation(program, "rf_point_pos");
+        out.point_color = rf::gl::glGetUniformLocation(program, "rf_point_color");
+        out.point_spot = rf::gl::glGetUniformLocation(program, "rf_point_spot");
+        out.alpha_cutoff = rf::gl::glGetUniformLocation(program, "rf_alpha_cutoff");
+        out.premultiply = rf::gl::glGetUniformLocation(program, "rf_premultiply");
+        out.encode_srgb = rf::gl::glGetUniformLocation(program, "rf_encode_srgb");
+        return out.clip >= 0 && out.albedo >= 0 && out.normal >= 0 && out.ambient >= 0 &&
+               out.directional_count >= 0 && out.directional_dir >= 0 &&
+               out.directional_color >= 0 && out.point_count >= 0 && out.point_pos >= 0 &&
+               out.point_color >= 0 && out.point_spot >= 0 && out.alpha_cutoff >= 0 &&
+               out.premultiply >= 0 && out.encode_srgb >= 0;
+    }
+
+    struct DrawGuard
+    {
+        DrawGuard() = default;
+
+        bool active = false;
+        rf::gl::GLint viewport[4] = {};
+        rf::gl::GLint program = 0;
+        rf::gl::GLint vertex_array = 0;
+        rf::gl::GLint array_buffer = 0;
+        rf::gl::GLint active_texture = 0;
+        rf::gl::GLint texture0 = 0;
+        rf::gl::GLint texture1 = 0;
+        rf::gl::GLboolean blend = 0;
+        rf::gl::GLboolean depth = 0;
+        rf::gl::GLboolean cull = 0;
+        rf::gl::GLboolean scissor = 0;
+        rf::gl::GLboolean dither = 0;
+        rf::gl::GLboolean srgb = 0;
+        rf::gl::GLboolean color[4] = {};
+        rf::gl::GLint src_rgb = 0;
+        rf::gl::GLint dst_rgb = 0;
+        rf::gl::GLint src_alpha = 0;
+        rf::gl::GLint dst_alpha = 0;
+
+        ~DrawGuard()
+        {
+            restore();
+        }
+
+        DrawGuard(const DrawGuard&) = delete;
+        DrawGuard& operator=(const DrawGuard&) = delete;
+
+        bool begin()
+        {
+            rf::gl::glGetIntegerv(k_viewport, viewport);
+            rf::gl::glGetIntegerv(k_current_program, &program);
+            rf::gl::glGetIntegerv(k_vertex_array_binding, &vertex_array);
+            rf::gl::glGetIntegerv(k_array_buffer_binding, &array_buffer);
+            rf::gl::glGetIntegerv(k_active_texture, &active_texture);
+            rf::gl::glActiveTexture(k_texture0);
+            rf::gl::glGetIntegerv(k_texture_binding_2d, &texture0);
+            rf::gl::glActiveTexture(k_texture0 + 1);
+            rf::gl::glGetIntegerv(k_texture_binding_2d, &texture1);
+            rf::gl::glActiveTexture(static_cast<rf::gl::GLenum>(active_texture));
+            blend = rf::gl::glIsEnabled(k_blend);
+            depth = rf::gl::glIsEnabled(k_depth_test);
+            cull = rf::gl::glIsEnabled(k_cull_face);
+            scissor = rf::gl::glIsEnabled(k_scissor_test);
+            dither = rf::gl::glIsEnabled(k_dither);
+            srgb = rf::gl::glIsEnabled(k_framebuffer_srgb);
+            rf::gl::glGetBooleanv(k_color_writemask, color);
+            rf::gl::glGetIntegerv(k_blend_src_rgb, &src_rgb);
+            rf::gl::glGetIntegerv(k_blend_dst_rgb, &dst_rgb);
+            rf::gl::glGetIntegerv(k_blend_src_alpha, &src_alpha);
+            rf::gl::glGetIntegerv(k_blend_dst_alpha, &dst_alpha);
+
+            if (drain_errors())
+            {
+                return false;
+            }
+
+            active = true;
+            return true;
+        }
+
+        void restore()
+        {
+            if (!active)
+            {
+                return;
+            }
+
+            active = false;
+            rf::gl::glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+            rf::gl::glUseProgram(static_cast<rf::gl::GLuint>(program));
+            rf::gl::glBindVertexArray(static_cast<rf::gl::GLuint>(vertex_array));
+            rf::gl::glBindBuffer(k_array_buffer, static_cast<rf::gl::GLuint>(array_buffer));
+            rf::gl::glActiveTexture(k_texture0);
+            rf::gl::glBindTexture(k_texture_2d, static_cast<rf::gl::GLuint>(texture0));
+            rf::gl::glActiveTexture(k_texture0 + 1);
+            rf::gl::glBindTexture(k_texture_2d, static_cast<rf::gl::GLuint>(texture1));
+            rf::gl::glActiveTexture(static_cast<rf::gl::GLenum>(active_texture));
+            set_cap(k_blend, blend);
+            set_cap(k_depth_test, depth);
+            set_cap(k_cull_face, cull);
+            set_cap(k_scissor_test, scissor);
+            set_cap(k_dither, dither);
+            set_cap(k_framebuffer_srgb, srgb);
+            rf::gl::glColorMask(color[0], color[1], color[2], color[3]);
+            rf::gl::glBlendFuncSeparate(static_cast<rf::gl::GLenum>(src_rgb),
+                                        static_cast<rf::gl::GLenum>(dst_rgb),
+                                        static_cast<rf::gl::GLenum>(src_alpha),
+                                        static_cast<rf::gl::GLenum>(dst_alpha));
+        }
+    };
+
+    void bind_attribs(std::uint32_t first_instance)
+    {
+        const auto base = static_cast<std::uintptr_t>(first_instance) * k_instance_stride;
+
+        for (rf::gl::GLuint location = 0; location < 4; ++location)
+        {
+            const auto offset = base + static_cast<std::uintptr_t>(location) * 16u;
+            rf::gl::glEnableVertexAttribArray(location);
+            rf::gl::glVertexAttribPointer(location,
+                                          4,
+                                          k_float,
+                                          0,
+                                          static_cast<rf::gl::GLsizei>(k_instance_stride),
+                                          reinterpret_cast<const void*>(offset));
+            rf::gl::glVertexAttribDivisor(location, 1);
+        }
+    }
+
+    void pack_lights(const rf::core::CommandStream& stream,
+                     float ambient[3],
+                     float directional_dir[k_max_directional * 4],
+                     float directional_color[k_max_directional * 4],
+                     std::uint32_t& directional_count,
+                     float point_pos[k_max_point * 4],
+                     float point_color[k_max_point * 4],
+                     float point_spot[k_max_point * 4],
+                     std::uint32_t& point_count)
+    {
+        ambient[0] = 0.0f;
+        ambient[1] = 0.0f;
+        ambient[2] = 0.0f;
+        directional_count = 0;
+        point_count = 0;
+
+        for (std::uint32_t i = 0; i < k_max_point; ++i)
+        {
+            point_pos[i * 4 + 2] = 1.0f;
+        }
+
+        for (std::uint32_t i = 0; i < stream.light_count; ++i)
+        {
+            const rf::core::Light& light = stream.lights[i];
+            const float red = light.color_r * light.intensity;
+            const float green = light.color_g * light.intensity;
+            const float blue = light.color_b * light.intensity;
+
+            if (light.type == rf::core::ELightType::Ambient)
+            {
+                ambient[0] = red;
+                ambient[1] = green;
+                ambient[2] = blue;
+                continue;
+            }
+
+            if (light.type == rf::core::ELightType::Directional)
+            {
+                float* dir = directional_dir + directional_count * 4;
+                float* color = directional_color + directional_count * 4;
+                dir[0] = light.direction_x;
+                dir[1] = light.direction_y;
+                color[0] = red;
+                color[1] = green;
+                color[2] = blue;
+                ++directional_count;
+                continue;
+            }
+
+            float* pos = point_pos + point_count * 4;
+            float* color = point_color + point_count * 4;
+            float* spot = point_spot + point_count * 4;
+            pos[0] = light.position_x;
+            pos[1] = light.position_y;
+            pos[2] = light.range;
+            pos[3] = light.type == rf::core::ELightType::Spot ? 1.0f : 0.0f;
+            color[0] = red;
+            color[1] = green;
+            color[2] = blue;
+            spot[0] = light.direction_x;
+            spot[1] = light.direction_y;
+            spot[2] = light.inner_angle;
+            spot[3] = light.outer_angle;
+            ++point_count;
+        }
+    }
+} // namespace
+
+namespace rf::gl
+{
+    const char* GlDevice::sprite_vertex()
+    {
+        return R"glsl(#version 410 core
+layout(location = 0) in vec4 rf_world0;
+layout(location = 1) in vec4 rf_world1;
+layout(location = 2) in vec4 rf_uvcolor;
+layout(location = 3) in vec4 rf_color;
+uniform mat4 rf_clip;
+out vec2 rf_uv;
+out vec4 rf_tint;
+out float rf_normal_scale;
+out vec2 rf_tangent;
+out vec2 rf_bitangent;
+out vec2 rf_world;
+void main()
+{
+    float x = ((gl_VertexID & 1) == 0) ? -0.5 : 0.5;
+    float y = (gl_VertexID < 2) ? -0.5 : 0.5;
+    vec2 local = vec2(x, y);
+    float xx = rf_world0.x;
+    float xy = rf_world0.y;
+    float tx = rf_world0.z;
+    float yx = rf_world0.w;
+    float yy = rf_world1.x;
+    float ty = rf_world1.y;
+    vec2 world = vec2(xx * local.x + xy * local.y + tx, yx * local.x + yy * local.y + ty);
+    vec2 corner = local + vec2(0.5);
+    rf_uv = vec2(mix(rf_world1.z, rf_uvcolor.x, corner.x), mix(rf_world1.w, rf_uvcolor.y, corner.y));
+    rf_tint = vec4(rf_uvcolor.z, rf_uvcolor.w, rf_color.x, rf_color.y);
+    rf_normal_scale = rf_color.z;
+    rf_tangent = vec2(xx, yx);
+    rf_bitangent = vec2(xy, yy);
+    rf_world = world;
+    gl_Position = rf_clip * vec4(world, 0.0, 1.0);
+}
+)glsl";
+    }
+
+    const char* GlDevice::sprite_fragment()
+    {
+        return R"glsl(#version 410 core
+in vec2 rf_uv;
+in vec4 rf_tint;
+in float rf_normal_scale;
+in vec2 rf_tangent;
+in vec2 rf_bitangent;
+in vec2 rf_world;
+layout(location = 0) out vec4 rf_color;
+uniform sampler2D rf_albedo;
+uniform sampler2D rf_normal;
+uniform vec3 rf_ambient;
+uniform int rf_directional_count;
+uniform vec4 rf_directional_dir[4];
+uniform vec4 rf_directional_color[4];
+uniform int rf_point_count;
+uniform vec4 rf_point_pos[16];
+uniform vec4 rf_point_color[16];
+uniform vec4 rf_point_spot[16];
+uniform float rf_alpha_cutoff;
+uniform int rf_premultiply;
+uniform int rf_encode_srgb;
+
+vec2 unit_or(vec2 v, vec2 fallback)
+{
+    float len2 = dot(v, v);
+
+    if (len2 == 0.0)
+    {
+        return fallback;
+    }
+
+    return v / sqrt(len2);
+}
+
+float encode_channel(float c)
+{
+    if (c <= 0.0031308)
+    {
+        return c * 12.92;
+    }
+
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+vec3 shade(vec3 n)
+{
+    vec3 sum = rf_ambient;
+
+    for (int i = 0; i < 4; ++i)
+    {
+        if (i >= rf_directional_count)
+        {
+            break;
+        }
+
+        vec2 travel = rf_directional_dir[i].xy;
+        float len2 = dot(travel, travel);
+
+        if (len2 == 0.0)
+        {
+            continue;
+        }
+
+        vec3 light = -vec3(travel / sqrt(len2), 0.0);
+        sum += rf_directional_color[i].rgb * max(dot(n, light), 0.0);
+    }
+
+    for (int i = 0; i < 16; ++i)
+    {
+        if (i >= rf_point_count)
+        {
+            break;
+        }
+
+        vec2 to_light = rf_point_pos[i].xy - rf_world;
+        float dist2 = dot(to_light, to_light);
+        bool spot = rf_point_pos[i].w > 0.5;
+        vec3 light = vec3(0.0, 0.0, 1.0);
+        float atten = 1.0;
+
+        if (dist2 == 0.0)
+        {
+            if (spot)
+            {
+                atten = 0.0;
+            }
+        }
+        else
+        {
+            float dist = sqrt(dist2);
+            light = vec3(to_light / dist, 0.0);
+            float falloff = clamp(1.0 - dist / rf_point_pos[i].z, 0.0, 1.0);
+            atten = falloff * falloff;
+
+            if (spot)
+            {
+                vec2 axis = rf_point_spot[i].xy;
+                float axis2 = dot(axis, axis);
+
+                if (axis2 == 0.0)
+                {
+                    atten = 0.0;
+                }
+                else
+                {
+                    vec3 axis_n = vec3(axis / sqrt(axis2), 0.0);
+                    float cos_theta = dot(-light, axis_n);
+                    float cos_inner = cos(rf_point_spot[i].z);
+                    float cos_outer = cos(rf_point_spot[i].w);
+                    float cone = 0.0;
+
+                    if (cos_theta >= cos_outer)
+                    {
+                        if (cos_inner <= cos_outer)
+                        {
+                            cone = 1.0;
+                        }
+                        else
+                        {
+                            cone = clamp((cos_theta - cos_outer) / (cos_inner - cos_outer), 0.0, 1.0);
+                        }
+                    }
+
+                    atten *= cone;
+                }
+            }
+        }
+
+        sum += rf_point_color[i].rgb * atten * max(dot(n, light), 0.0);
+    }
+
+    return sum;
+}
+
+void main()
+{
+    vec2 tangent = unit_or(rf_tangent, vec2(1.0, 0.0));
+    vec2 bitangent = unit_or(rf_bitangent, vec2(0.0, 1.0));
+    vec3 sampled = texture(rf_normal, rf_uv).rgb * 2.0 - 1.0;
+    sampled.xy *= rf_normal_scale;
+
+    if (dot(sampled, sampled) == 0.0)
+    {
+        sampled = vec3(0.0, 0.0, 1.0);
+    }
+    else
+    {
+        sampled = normalize(sampled);
+    }
+
+    vec3 n = vec3(tangent * sampled.x + bitangent * sampled.y, sampled.z);
+
+    if (dot(n, n) == 0.0)
+    {
+        n = vec3(0.0, 0.0, 1.0);
+    }
+    else
+    {
+        n = normalize(n);
+    }
+
+    vec4 albedo = texture(rf_albedo, rf_uv);
+    vec3 linear = albedo.rgb * rf_tint.rgb * shade(n);
+    float alpha = albedo.a * rf_tint.a;
+
+    if (rf_alpha_cutoff > 0.0 && alpha < rf_alpha_cutoff)
+    {
+        discard;
+    }
+
+    linear = clamp(linear, 0.0, 1.0);
+
+    if (rf_premultiply != 0)
+    {
+        linear *= clamp(alpha, 0.0, 1.0);
+    }
+
+    if (rf_encode_srgb != 0)
+    {
+        linear = vec3(encode_channel(linear.r), encode_channel(linear.g), encode_channel(linear.b));
+    }
+
+    rf_color = vec4(linear, clamp(alpha, 0.0, 1.0));
+}
+)glsl";
+    }
+
+    bool GlDevice::draw_procs() const
+    {
+        return rf::gl::glGetError != nullptr && rf::gl::glGenVertexArrays != nullptr &&
+               rf::gl::glDeleteVertexArrays != nullptr && rf::gl::glBindVertexArray != nullptr &&
+               rf::gl::glGenBuffers != nullptr && rf::gl::glDeleteBuffers != nullptr &&
+               rf::gl::glBindBuffer != nullptr && rf::gl::glBufferData != nullptr &&
+               rf::gl::glBufferSubData != nullptr && rf::gl::glVertexAttribPointer != nullptr &&
+               rf::gl::glEnableVertexAttribArray != nullptr &&
+               rf::gl::glVertexAttribDivisor != nullptr &&
+               rf::gl::glDrawArraysInstanced != nullptr && rf::gl::glUseProgram != nullptr &&
+               rf::gl::glGetUniformLocation != nullptr && rf::gl::glUniformMatrix4fv != nullptr &&
+               rf::gl::glUniform4fv != nullptr && rf::gl::glUniform3fv != nullptr &&
+               rf::gl::glUniform1i != nullptr && rf::gl::glUniform1f != nullptr &&
+               rf::gl::glActiveTexture != nullptr && rf::gl::glBindTexture != nullptr &&
+               rf::gl::glGenTextures != nullptr && rf::gl::glDeleteTextures != nullptr &&
+               rf::gl::glTexParameteri != nullptr && rf::gl::glTexImage2D != nullptr &&
+               rf::gl::glViewport != nullptr && rf::gl::glGetIntegerv != nullptr &&
+               rf::gl::glEnable != nullptr && rf::gl::glDisable != nullptr &&
+               rf::gl::glIsEnabled != nullptr && rf::gl::glBlendFunc != nullptr &&
+               rf::gl::glBlendFuncSeparate != nullptr && rf::gl::glColorMask != nullptr &&
+               rf::gl::glGetBooleanv != nullptr &&
+               rf::gl::glGetFramebufferAttachmentParameteriv != nullptr;
+    }
+
+    void GlDevice::release_draw_objects()
+    {
+        bool touched = false;
+
+        if (quad_array_ != 0 && rf::gl::glDeleteVertexArrays != nullptr)
+        {
+            rf::gl::glDeleteVertexArrays(1, &quad_array_);
+            quad_array_ = 0;
+            touched = true;
+        }
+
+        if (rf::gl::glDeleteBuffers != nullptr)
+        {
+            for (std::uint32_t i = 0; i < 4; ++i)
+            {
+                if (instance_names_[i] == 0)
+                {
+                    continue;
+                }
+
+                rf::gl::glDeleteBuffers(1, &instance_names_[i]);
+                instance_names_[i] = 0;
+                touched = true;
+            }
+        }
+
+        if (white_name_ != 0 && rf::gl::glDeleteTextures != nullptr)
+        {
+            rf::gl::glDeleteTextures(1, &white_name_);
+            white_name_ = 0;
+            touched = true;
+        }
+
+        if (touched)
+        {
+            drain_errors();
+        }
+    }
+
+    rf::core::EStatus GlDevice::validate_draws(const rf::core::CommandStream& stream) const
+    {
+        if (stream.draws == nullptr)
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        if (stream.viewport_width == 0 || stream.viewport_height == 0)
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        if (!fits_int(stream.viewport_x) || !fits_int(stream.viewport_y) ||
+            !fits_int(stream.viewport_width) || !fits_int(stream.viewport_height))
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        for (std::uint32_t i = 0; i < 16; ++i)
+        {
+            if (!finite_channel(stream.camera.clip[i]))
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+        }
+
+        if (stream.light_count > 0 && stream.lights == nullptr)
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        std::uint32_t ambient = 0;
+        std::uint32_t directional = 0;
+        std::uint32_t points = 0;
+
+        for (std::uint32_t i = 0; i < stream.light_count; ++i)
+        {
+            const rf::core::EStatus light =
+                check_light(stream.lights[i], ambient, directional, points);
+
+            if (light != rf::core::EStatus::Ok)
+            {
+                return light;
+            }
+        }
+
+        if (stream.material_count > 0 && stream.materials == nullptr)
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        if (stream.instance_count > 0 && stream.instances == nullptr)
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        for (std::uint32_t draw_index = 0; draw_index < stream.draw_count; ++draw_index)
+        {
+            const rf::core::DrawSpritesCommand& draw = stream.draws[draw_index];
+
+            if (draw.instance_count > 0 &&
+                draw.first_instance >
+                    (std::numeric_limits<std::uint32_t>::max() - draw.instance_count))
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+
+            if (draw.first_instance + draw.instance_count > stream.instance_count)
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+
+            for (std::uint32_t i = 0; i < draw.instance_count; ++i)
+            {
+                if (!instance_finite(stream.instances[draw.first_instance + i]))
+                {
+                    return rf::core::EStatus::InvalidArgument;
+                }
+            }
+        }
+
+        if (stream.instance_count > instance_capacity_)
+        {
+            return rf::core::EStatus::OutOfCapacity;
+        }
+
+        if (instance_capacity_ > (std::numeric_limits<std::uint32_t>::max() / k_instance_stride))
+        {
+            return rf::core::EStatus::OutOfCapacity;
+        }
+
+        const std::uint64_t bytes =
+            static_cast<std::uint64_t>(instance_capacity_) * k_instance_stride;
+
+        if (bytes > static_cast<std::uint64_t>(std::numeric_limits<rf::gl::GLsizeiptr>::max()))
+        {
+            return rf::core::EStatus::OutOfCapacity;
+        }
+
+        if (stream.instance_count >
+            static_cast<std::uint32_t>(std::numeric_limits<rf::gl::GLsizei>::max()))
+        {
+            return rf::core::EStatus::OutOfCapacity;
+        }
+
+        for (std::uint32_t draw_index = 0; draw_index < stream.draw_count; ++draw_index)
+        {
+            const rf::core::DrawSpritesCommand& draw = stream.draws[draw_index];
+
+            if (draw.material.index >= stream.material_count || draw.material.generation != 1)
+            {
+                return rf::core::EStatus::StaleHandle;
+            }
+
+            const rf::core::MaterialDesc& material = stream.materials[draw.material.index];
+
+            if (material.normal.generation == 0)
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+
+            if (!texture_live(material.normal))
+            {
+                return rf::core::EStatus::StaleHandle;
+            }
+
+            if (material.albedo.generation != 0 && !texture_live(material.albedo))
+            {
+                return rf::core::EStatus::StaleHandle;
+            }
+
+            if (!pipeline_live(draw.pipeline))
+            {
+                return rf::core::EStatus::StaleHandle;
+            }
+        }
+
+        if (open_count_ == 0)
+        {
+            return rf::core::EStatus::InvalidArgument;
+        }
+
+        return rf::core::EStatus::Ok;
+    }
+
+    rf::core::EStatus GlDevice::ensure_draw_objects()
+    {
+        drain_errors();
+
+        if (quad_array_ == 0)
+        {
+            rf::gl::GLuint name = 0;
+            rf::gl::glGenVertexArrays(1, &name);
+
+            if (name == 0 || drain_errors())
+            {
+                if (name != 0)
+                {
+                    rf::gl::glDeleteVertexArrays(1, &name);
+                }
+
+                drain_errors();
+                return rf::core::EStatus::BackendFailure;
+            }
+
+            quad_array_ = name;
+        }
+
+        if (white_name_ == 0)
+        {
+            rf::gl::GLint previous = 0;
+            rf::gl::glGetIntegerv(k_texture_binding_2d, &previous);
+            rf::gl::GLuint name = 0;
+            rf::gl::glGenTextures(1, &name);
+
+            if (name == 0 || drain_errors())
+            {
+                if (name != 0)
+                {
+                    rf::gl::glDeleteTextures(1, &name);
+                }
+
+                rf::gl::glBindTexture(k_texture_2d, static_cast<rf::gl::GLuint>(previous));
+                drain_errors();
+                return rf::core::EStatus::BackendFailure;
+            }
+
+            const std::uint8_t white[4] = {255, 255, 255, 255};
+            rf::gl::glBindTexture(k_texture_2d, name);
+            rf::gl::glTexParameteri(k_texture_2d,
+                                    k_texture_min_filter,
+                                    static_cast<rf::gl::GLint>(k_nearest));
+            rf::gl::glTexParameteri(k_texture_2d,
+                                    k_texture_mag_filter,
+                                    static_cast<rf::gl::GLint>(k_nearest));
+            rf::gl::glTexParameteri(k_texture_2d,
+                                    k_texture_wrap_s,
+                                    static_cast<rf::gl::GLint>(k_clamp_to_edge));
+            rf::gl::glTexParameteri(k_texture_2d,
+                                    k_texture_wrap_t,
+                                    static_cast<rf::gl::GLint>(k_clamp_to_edge));
+            rf::gl::glTexImage2D(k_texture_2d,
+                                 0,
+                                 static_cast<rf::gl::GLint>(k_rgba8),
+                                 1,
+                                 1,
+                                 0,
+                                 k_rgba,
+                                 k_unsigned_byte,
+                                 white);
+            rf::gl::glBindTexture(k_texture_2d, static_cast<rf::gl::GLuint>(previous));
+
+            if (drain_errors())
+            {
+                rf::gl::glDeleteTextures(1, &name);
+                drain_errors();
+                return rf::core::EStatus::BackendFailure;
+            }
+
+            white_name_ = name;
+        }
+
+        if (instance_capacity_ > 0)
+        {
+            rf::gl::GLint previous = 0;
+            rf::gl::glGetIntegerv(k_array_buffer_binding, &previous);
+            const rf::gl::GLsizeiptr bytes = static_cast<rf::gl::GLsizeiptr>(
+                static_cast<std::uint64_t>(instance_capacity_) * k_instance_stride);
+
+            for (std::uint32_t slot = 0; slot < frames_in_flight_; ++slot)
+            {
+                if (instance_names_[slot] != 0)
+                {
+                    continue;
+                }
+
+                rf::gl::GLuint name = 0;
+                rf::gl::glGenBuffers(1, &name);
+
+                if (name == 0 || drain_errors())
+                {
+                    if (name != 0)
+                    {
+                        rf::gl::glDeleteBuffers(1, &name);
+                    }
+
+                    rf::gl::glBindBuffer(k_array_buffer, static_cast<rf::gl::GLuint>(previous));
+                    drain_errors();
+                    return rf::core::EStatus::BackendFailure;
+                }
+
+                rf::gl::glBindBuffer(k_array_buffer, name);
+                rf::gl::glBufferData(k_array_buffer, bytes, nullptr, k_dynamic_draw);
+
+                if (drain_errors())
+                {
+                    rf::gl::glDeleteBuffers(1, &name);
+                    rf::gl::glBindBuffer(k_array_buffer, static_cast<rf::gl::GLuint>(previous));
+                    drain_errors();
+                    return rf::core::EStatus::BackendFailure;
+                }
+
+                instance_names_[slot] = name;
+            }
+
+            rf::gl::glBindBuffer(k_array_buffer, static_cast<rf::gl::GLuint>(previous));
+
+            if (drain_errors())
+            {
+                return rf::core::EStatus::BackendFailure;
+            }
+        }
+
+        return rf::core::EStatus::Ok;
+    }
+
+    rf::core::EStatus GlDevice::check_draw_programs(const rf::core::CommandStream& stream) const
+    {
+        drain_errors();
+
+        for (std::uint32_t i = 0; i < stream.draw_count; ++i)
+        {
+            const rf::core::PipelineHandle handle = stream.draws[i].pipeline;
+            SpriteLocations locations{};
+
+            if (!fill_locations(pipelines_[handle.index].name, locations) || drain_errors())
+            {
+                drain_errors();
+                return rf::core::EStatus::BackendFailure;
+            }
+        }
+
+        return rf::core::EStatus::Ok;
+    }
+
+    rf::core::EStatus GlDevice::execute_draws(const rf::core::CommandStream& stream)
+    {
+        drain_errors();
+        DrawGuard guard{};
+
+        if (!guard.begin())
+        {
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        rf::gl::glViewport(static_cast<rf::gl::GLint>(stream.viewport_x),
+                           static_cast<rf::gl::GLint>(stream.viewport_y),
+                           static_cast<rf::gl::GLint>(stream.viewport_width),
+                           static_cast<rf::gl::GLint>(stream.viewport_height));
+        rf::gl::glDisable(k_scissor_test);
+        rf::gl::glDisable(k_dither);
+        rf::gl::glDisable(k_depth_test);
+        rf::gl::glDisable(k_cull_face);
+        rf::gl::glColorMask(1, 1, 1, 1);
+
+        rf::gl::GLint draw_buffer = 0;
+        rf::gl::GLint encoding = 0;
+        rf::gl::glGetIntegerv(k_draw_buffer, &draw_buffer);
+        rf::gl::glGetFramebufferAttachmentParameteriv(k_draw_framebuffer,
+                                                      static_cast<rf::gl::GLenum>(draw_buffer),
+                                                      k_color_encoding,
+                                                      &encoding);
+
+        if (drain_errors())
+        {
+            guard.restore();
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        const bool encode = encoding != static_cast<rf::gl::GLint>(k_srgb);
+
+        if (encode)
+        {
+            rf::gl::glDisable(k_framebuffer_srgb);
+        }
+        else
+        {
+            rf::gl::glEnable(k_framebuffer_srgb);
+        }
+
+        const std::uint64_t epoch = open_epochs_[open_count_ - 1];
+        const std::uint32_t slot =
+            static_cast<std::uint32_t>(epoch % static_cast<std::uint64_t>(frames_in_flight_));
+
+        if (slot >= 4 || (stream.instance_count > 0 && instance_names_[slot] == 0) ||
+            quad_array_ == 0 || white_name_ == 0)
+        {
+            guard.restore();
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        rf::gl::glBindVertexArray(quad_array_);
+
+        if (stream.instance_count > 0)
+        {
+            rf::gl::glBindBuffer(k_array_buffer, instance_names_[slot]);
+            rf::gl::glBufferSubData(
+                k_array_buffer,
+                0,
+                static_cast<rf::gl::GLsizeiptr>(static_cast<std::uint64_t>(stream.instance_count) *
+                                                k_instance_stride),
+                stream.instances);
+        }
+
+        float ambient[3] = {};
+        float directional_dir[k_max_directional * 4] = {};
+        float directional_color[k_max_directional * 4] = {};
+        float point_pos[k_max_point * 4] = {};
+        float point_color[k_max_point * 4] = {};
+        float point_spot[k_max_point * 4] = {};
+        std::uint32_t directional_count = 0;
+        std::uint32_t point_count = 0;
+        pack_lights(stream,
+                    ambient,
+                    directional_dir,
+                    directional_color,
+                    directional_count,
+                    point_pos,
+                    point_color,
+                    point_spot,
+                    point_count);
+
+        for (std::uint32_t draw_index = 0; draw_index < stream.draw_count; ++draw_index)
+        {
+            const rf::core::DrawSpritesCommand& draw = stream.draws[draw_index];
+
+            if (draw.instance_count == 0)
+            {
+                continue;
+            }
+
+            const rf::core::MaterialDesc& material = stream.materials[draw.material.index];
+            const rf::core::EBlendMode blend =
+                static_cast<rf::core::EBlendMode>(pipelines_[draw.pipeline.index].blend);
+            SpriteLocations locations{};
+            fill_locations(pipelines_[draw.pipeline.index].name, locations);
+            rf::gl::glUseProgram(pipelines_[draw.pipeline.index].name);
+            rf::gl::glUniformMatrix4fv(locations.clip, 1, 0, stream.camera.clip);
+            rf::gl::glUniform3fv(locations.ambient, 1, ambient);
+            rf::gl::glUniform1i(locations.directional_count,
+                                static_cast<rf::gl::GLint>(directional_count));
+            rf::gl::glUniform4fv(locations.directional_dir, k_max_directional, directional_dir);
+            rf::gl::glUniform4fv(locations.directional_color, k_max_directional, directional_color);
+            rf::gl::glUniform1i(locations.point_count, static_cast<rf::gl::GLint>(point_count));
+            rf::gl::glUniform4fv(locations.point_pos, k_max_point, point_pos);
+            rf::gl::glUniform4fv(locations.point_color, k_max_point, point_color);
+            rf::gl::glUniform4fv(locations.point_spot, k_max_point, point_spot);
+            rf::gl::glUniform1i(locations.albedo, 0);
+            rf::gl::glUniform1i(locations.normal, 1);
+            rf::gl::glUniform1f(locations.alpha_cutoff, material.alpha_cutoff);
+            rf::gl::glUniform1i(locations.premultiply,
+                                blend == rf::core::EBlendMode::Premultiplied ? 1 : 0);
+            rf::gl::glUniform1i(locations.encode_srgb, encode ? 1 : 0);
+
+            const rf::gl::GLuint albedo = material.albedo.generation == 0
+                                              ? white_name_
+                                              : textures_[material.albedo.index].name;
+            rf::gl::glActiveTexture(k_texture0);
+            rf::gl::glBindTexture(k_texture_2d, albedo);
+            rf::gl::glActiveTexture(k_texture0 + 1);
+            rf::gl::glBindTexture(k_texture_2d, textures_[material.normal.index].name);
+
+            if (blend == rf::core::EBlendMode::Opaque)
+            {
+                rf::gl::glDisable(k_blend);
+            }
+            else if (blend == rf::core::EBlendMode::Alpha)
+            {
+                rf::gl::glEnable(k_blend);
+                rf::gl::glBlendFunc(k_src_alpha, k_one_minus_src_alpha);
+            }
+            else
+            {
+                rf::gl::glEnable(k_blend);
+                rf::gl::glBlendFunc(k_one, k_one_minus_src_alpha);
+            }
+
+            bind_attribs(draw.first_instance);
+            rf::gl::glDrawArraysInstanced(k_triangle_strip,
+                                          0,
+                                          4,
+                                          static_cast<rf::gl::GLsizei>(draw.instance_count));
+
+            if (drain_errors())
+            {
+                guard.restore();
+                drain_errors();
+                return rf::core::EStatus::BackendFailure;
+            }
+        }
+
+        guard.restore();
+
+        if (drain_errors())
+        {
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        return rf::core::EStatus::Ok;
+    }
+} // namespace rf::gl

@@ -54,6 +54,7 @@ add_library(Rendering.ECS STATIC
 set(RF_GL_PLATFORM_SOURCES
     src/gl/generated/gl_functions.cpp
     src/gl/gl_device.cpp
+    src/gl/sprite_submit.cpp
     src/gl/platform/event_queue.cpp
     src/gl/platform/gl_context.cpp
     src/gl/platform/gl_version.cpp

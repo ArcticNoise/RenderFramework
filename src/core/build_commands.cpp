@@ -509,6 +509,10 @@ namespace
 
         out.draw_count = batch_count;
         out.instance_count = scene.sprite_count;
+        out.viewport_x = scene.camera.viewport_x;
+        out.viewport_y = scene.camera.viewport_y;
+        out.viewport_width = scene.camera.viewport_width;
+        out.viewport_height = scene.camera.viewport_height;
         out.stats.sprite_count = scene.sprite_count;
         out.stats.batch_count = batch_count;
         out.stats.clipped_lights = 0;

@@ -82,6 +82,14 @@ namespace rf::gl
         void release_texture(std::uint32_t index);
         void release_buffer(std::uint32_t index);
         void release_pipeline(std::uint32_t index);
+        rf::core::EStatus validate_draws(const rf::core::CommandStream& stream) const;
+        rf::core::EStatus ensure_draw_objects();
+        rf::core::EStatus check_draw_programs(const rf::core::CommandStream& stream) const;
+        rf::core::EStatus execute_draws(const rf::core::CommandStream& stream);
+        void release_draw_objects();
+        bool draw_procs() const;
+        static const char* sprite_vertex();
+        static const char* sprite_fragment();
 
         static constexpr std::uint8_t k_kind_texture = 1;
         static constexpr std::uint8_t k_kind_buffer = 2;
@@ -112,5 +120,10 @@ namespace rf::gl
         std::uint64_t latest_begun_ = 0;
         bool have_begun_ = false;
         bool inited_ = false;
+        std::uint32_t frames_in_flight_ = 0;
+        std::uint32_t instance_capacity_ = 0;
+        std::uint32_t quad_array_ = 0;
+        std::uint32_t instance_names_[4] = {};
+        std::uint32_t white_name_ = 0;
     };
 } // namespace rf::gl

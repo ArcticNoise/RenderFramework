@@ -3,6 +3,7 @@
 #include <rf/core/EBlendMode.hpp>
 #include <rf/core/EBufferUse.hpp>
 #include <rf/core/ECommandType.hpp>
+#include <rf/core/ELightType.hpp>
 #include <rf/core/EStatus.hpp>
 #include <rf/core/ETextureFormat.hpp>
 #include <rf/core/buffer_desc.hpp>
@@ -19,6 +20,7 @@
 #include <rf/core/frame_ring_desc.hpp>
 #include <rf/core/frame_slot.hpp>
 #include <rf/core/gpu_sprite_instance.hpp>
+#include <rf/core/light.hpp>
 #include <rf/core/material_desc.hpp>
 #include <rf/core/material_handle.hpp>
 #include <rf/core/module_info.hpp>

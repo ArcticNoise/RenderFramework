@@ -315,7 +315,7 @@ TEST(ClearSubmit, non_finite_clear_is_invalid_argument)
     }
 }
 
-TEST(ClearSubmit, positive_draw_count_is_unsupported)
+TEST(ClearSubmit, draw_with_zero_viewport_does_not_read_the_draw_list)
 {
     rf::gl::GlDevice device;
     ASSERT_EQ(device.init(device_desc()), rf::core::EStatus::Ok);
@@ -323,15 +323,15 @@ TEST(ClearSubmit, positive_draw_count_is_unsupported)
     one.draw_count = 1;
     one.draws = reinterpret_cast<rf::core::DrawSpritesCommand*>(static_cast<std::uintptr_t>(1));
     one.instances = reinterpret_cast<rf::core::GpuSpriteInstance*>(static_cast<std::uintptr_t>(1));
-    EXPECT_EQ(device.submit(one), rf::core::EStatus::Unsupported);
+    EXPECT_EQ(device.submit(one), rf::core::EStatus::InvalidArgument);
 
     rf::core::CommandStream many = one;
     many.draw_count = 1000;
-    EXPECT_EQ(device.submit(many), rf::core::EStatus::Unsupported);
+    EXPECT_EQ(device.submit(many), rf::core::EStatus::InvalidArgument);
 
     rf::core::CommandStream full = one;
     full.draw_count = std::numeric_limits<std::uint32_t>::max();
-    EXPECT_EQ(device.submit(full), rf::core::EStatus::Unsupported);
+    EXPECT_EQ(device.submit(full), rf::core::EStatus::InvalidArgument);
 }
 
 TEST(ClearSubmit, null_clear_proc_is_backend_failure)
@@ -566,7 +566,7 @@ TEST_F(ClearGpu, rejection_leaves_the_target_unchanged)
     rf::core::CommandStream draws = clear_stream(1.0f, 0.0f, 0.0f, 1.0f);
     draws.draw_count = 1;
     draws.draws = reinterpret_cast<rf::core::DrawSpritesCommand*>(static_cast<std::uintptr_t>(1));
-    EXPECT_EQ(device_.submit(draws), rf::core::EStatus::Unsupported);
+    EXPECT_EQ(device_.submit(draws), rf::core::EStatus::InvalidArgument);
     ASSERT_TRUE(read_pixels(4, 4, pixels));
     expect_solid(pixels, 0, 255, 0, 255);
 

@@ -8,6 +8,8 @@ namespace rf::core
 {
     struct DrawSpritesCommand;
     struct GpuSpriteInstance;
+    struct Light;
+    struct MaterialDesc;
 
     struct CommandStream
     {
@@ -23,6 +25,14 @@ namespace rf::core
         std::uint32_t instance_count;
         std::uint32_t instance_capacity;
         BuildStats stats;
+        std::uint32_t viewport_x;
+        std::uint32_t viewport_y;
+        std::uint32_t viewport_width;
+        std::uint32_t viewport_height;
+        const MaterialDesc* materials;
+        std::uint32_t material_count;
+        const Light* lights;
+        std::uint32_t light_count;
 
         std::uint64_t command_hash() const;
     };

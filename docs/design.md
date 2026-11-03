@@ -678,9 +678,26 @@ On success the entry is inserted so the queue stays ordered by ascending epoch. 
 
 ## Backend interface
 
-Core defines the seam. The OpenGL target implements it. There is one class, not a plugin registry.
+Core defines the seam. The OpenGL target implements it. There is one device class, not a plugin registry. One public type per header.
 
-`include/rf/core/device.hpp`
+### Texture format
+
+`include/rf/core/ETextureFormat.hpp`
+
+```cpp
+enum class ETextureFormat : std::uint8_t
+{
+    Rgba8Unorm = 1,
+    Rgba8Srgb,
+    Rgba8Normal,
+};
+```
+
+`Rgba8Unorm` is 1, `Rgba8Srgb` is 2, and `Rgba8Normal` is 3. Zero is not a named format. `Rgba8Srgb` is albedo. `Rgba8Normal` is a linear tangent-space normal, stored as `GL_RGBA8`. Sampling an sRGB albedo converts to linear in the shader. Lighting is linear. The default framebuffer is sRGB when the platform surface can be, and the shader writes linear color for the hardware conversion. If the surface cannot be sRGB, the shader applies the encode. Those conversions belong to the shaded draw, not to texture creation.
+
+### Texture description
+
+`include/rf/core/texture_desc.hpp`
 
 ```cpp
 struct TextureDesc
@@ -689,14 +706,15 @@ struct TextureDesc
     std::uint32_t height;
     ETextureFormat format;
 };
+```
 
-enum class ETextureFormat : std::uint8_t
-{
-    Rgba8Unorm = 1,
-    Rgba8Srgb,
-    Rgba8Normal,
-};
+The header includes `ETextureFormat.hpp`. There are no default member initializers. Value-initialization is a zero size and format `0`. The record is trivially copyable and trivially destructible. A zero width or a zero height is not a valid texture.
 
+### Texture upload
+
+`include/rf/core/texture_upload.hpp`
+
+```cpp
 struct TextureUpload
 {
     const std::uint8_t* pixels;
@@ -704,29 +722,64 @@ struct TextureUpload
     std::uint32_t height;
     std::uint32_t stride_bytes;
 };
+```
 
-struct BufferDesc
-{
-    std::uint32_t size_bytes;
-    EBufferUse use;
-};
+There are no default member initializers. Value-initialization is a null pointer and zeroes. The record is trivially copyable and trivially destructible. Each texel is `RGBA8`, so a tight row is `width * 4` bytes. `stride_bytes` is that row or larger, and it is a multiple of 4.
 
+### Buffer use
+
+`include/rf/core/EBufferUse.hpp`
+
+```cpp
 enum class EBufferUse : std::uint8_t
 {
     Vertex = 1,
     Index,
     Uniform,
 };
+```
 
+`Vertex` is 1, `Index` is 2, and `Uniform` is 3. Zero is not a named use.
+
+### Buffer description
+
+`include/rf/core/buffer_desc.hpp`
+
+```cpp
+struct BufferDesc
+{
+    std::uint32_t size_bytes;
+    EBufferUse use;
+};
+```
+
+The header includes `EBufferUse.hpp`. There are no default member initializers. Value-initialization is size `0` and use `0`. The record is trivially copyable and trivially destructible. Size `0` is not a valid buffer.
+
+### Pipeline description
+
+`include/rf/core/pipeline_desc.hpp`
+
+```cpp
 struct PipelineDesc
 {
     EBlendMode blend;
 };
+```
 
+The header includes `EBlendMode.hpp`. There is no default member initializer. Value-initialization is blend `0`, which is not a named blend. The record is trivially copyable and trivially destructible. Core passes only `EBlendMode`. Shader source is not a Core field.
+
+### Device
+
+`include/rf/core/device.hpp`
+
+```cpp
 class Device
 {
 public:
     virtual ~Device();
+
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
 
     virtual EStatus create_texture(const TextureDesc& desc, TextureHandle& out) = 0;
     virtual EStatus destroy_texture(TextureHandle handle) = 0;
@@ -744,16 +797,181 @@ public:
     virtual EStatus destroy_pipeline(PipelineHandle handle) = 0;
 
     virtual EStatus submit(const CommandStream& stream) = 0;
+
+protected:
+    Device() = default;
 };
 ```
 
-The destructor is defined in a Core `.cpp`, so the vtable has a home and Core is not header-only. No `dynamic_cast`. No RTTI. Tests of Core do not subclass `Device`. They hash the stream. Backend tests use `GlDevice`.
+The header includes `EStatus.hpp` and the three GPU handle headers. It forward-declares `TextureDesc`, `TextureUpload`, `BufferDesc`, `PipelineDesc`, and `CommandStream`. Copy is deleted. The destructor is defined in a Core `.cpp`, so the vtable has a home and Core is not header-only. No `dynamic_cast`. No RTTI. Tests of Core do not subclass `Device`. They hash the stream. Backend tests use `GlDevice`.
 
-`ETextureFormat::Rgba8Srgb` is albedo. `Rgba8Normal` is a linear tangent-space normal. Sampling an sRGB albedo converts to linear in the shader. Lighting is linear. The default framebuffer is sRGB when the platform surface can be, and the shader writes linear color for the hardware conversion. If the surface cannot be sRGB, the shader applies the encode.
+`submit` is the seam that will consume a stream in order: clear, camera uniforms, then one instanced draw per `DrawSprites` command. `GlDevice::submit` returns `Unsupported` and does not read the stream. The clear and the draws are later tasks. It does not throw.
 
-`submit` consumes the stream in order: clear, set the camera uniforms, then one instanced draw per `DrawSprites` command. It returns `BackendFailure` on a GL error and does not throw.
+Builtin pipelines are the three blend modes. Shader source lives in the backend.
 
-Builtin pipelines are the three blend modes. Shader source lives in the backend. Core only passes `EBlendMode`.
+### GL device description
+
+`include/rf/gl/gl_device_desc.hpp`
+
+```cpp
+struct GlDeviceDesc
+{
+    std::uint32_t frames_in_flight;
+    std::uint32_t instance_capacity;
+    std::uint32_t texture_capacity;
+    std::uint32_t buffer_capacity;
+    std::uint32_t pipeline_capacity;
+};
+```
+
+There are no default member initializers. Value-initialization zeroes every field. The record is trivially copyable and trivially destructible. `frames_in_flight` and `instance_capacity` initialize the owned frame ring. The other three fields are the handle-table capacities. Capacity `0` is valid and issues no handle of that kind.
+
+### GL device
+
+`include/rf/gl/gl_device.hpp`
+
+```cpp
+class GlDevice : public rf::core::Device
+{
+public:
+    GlDevice();
+    ~GlDevice() override;
+
+    GlDevice(const GlDevice&) = delete;
+    GlDevice& operator=(const GlDevice&) = delete;
+
+    rf::core::EStatus init(const GlDeviceDesc& desc);
+    rf::core::EStatus begin_frame(std::uint64_t epoch);
+    rf::core::EStatus end_frame(std::uint64_t epoch);
+
+    rf::core::EStatus create_texture(const rf::core::TextureDesc& desc,
+                                     rf::core::TextureHandle& out) override;
+    rf::core::EStatus destroy_texture(rf::core::TextureHandle handle) override;
+    rf::core::EStatus upload_texture(rf::core::TextureHandle handle,
+                                     const rf::core::TextureUpload& upload) override;
+
+    rf::core::EStatus create_buffer(const rf::core::BufferDesc& desc,
+                                    rf::core::BufferHandle& out) override;
+    rf::core::EStatus destroy_buffer(rf::core::BufferHandle handle) override;
+    rf::core::EStatus write_buffer(rf::core::BufferHandle handle,
+                                   std::uint32_t offset,
+                                   const void* data,
+                                   std::uint32_t size) override;
+
+    rf::core::EStatus create_pipeline(const rf::core::PipelineDesc& desc,
+                                      rf::core::PipelineHandle& out) override;
+    rf::core::EStatus create_pipeline(const rf::core::PipelineDesc& desc,
+                                      const char* vertex_source,
+                                      const char* fragment_source,
+                                      rf::core::PipelineHandle& out);
+    rf::core::EStatus destroy_pipeline(rf::core::PipelineHandle handle) override;
+
+    rf::core::EStatus submit(const rf::core::CommandStream& stream) override;
+
+    rf::core::EStatus texture_name(rf::core::TextureHandle handle, std::uint32_t& out) const;
+    rf::core::EStatus buffer_name(rf::core::BufferHandle handle, std::uint32_t& out) const;
+    rf::core::EStatus pipeline_name(rf::core::PipelineHandle handle, std::uint32_t& out) const;
+    rf::core::EStatus pipeline_blend(rf::core::PipelineHandle handle,
+                                     rf::core::EBlendMode& out) const;
+
+    const rf::core::FrameRing& frame_ring() const;
+};
+```
+
+The header includes `device.hpp`, `frame_ring.hpp`, and `EBlendMode.hpp`, and forward-declares `GlDeviceDesc`. Namespace `rf::gl`. `GlDevice` owns a `FrameRing` and the GL names for textures, buffers, and pipelines. It is not copyable. The destructor deletes every GL name still held, including names waiting on the deletion queue, frees the tables, and does not throw. If it holds no GL name, it does not call GL. A default-constructed device is not initialized. It does not create a context and it does not call `load_functions`. The caller makes a 4.1 core context current and loads the committed loader before a call that touches GL.
+
+Handles follow the Core rule. Generation `0` is never issued. The first live generation is `1`. Destroy bumps the generation and skips `0` on wrap. The next create reuses the most recently destroyed index. Index `0` is a valid slot.
+
+`init` checks, in order. On failure the device is unchanged.
+
+1. `frames_in_flight` outside `1..4` is `InvalidArgument`.
+2. `frames_in_flight > 1` and `instance_capacity > uint32_max / (frames_in_flight - 1)` is `InvalidArgument`.
+3. Already initialized is `InvalidArgument`.
+4. A table allocation fails is `OutOfMemory`. Capacity `0` allocates nothing.
+5. The owned frame ring is then initialized with `frames_in_flight` and `instance_capacity`. A failure frees the tables and leaves the device uninitialized.
+
+On success every free list is empty and the next index is `0`. No epoch is open.
+
+`begin_frame` checks, in order. Not initialized is `InvalidArgument`. Otherwise the owned ring selects that epoch. A newly opened fence is recorded. Reselecting an epoch that is already open returns `Ok` and does not record a second fence. Reselecting the newest epoch after `end_frame` closed it returns `Ok` and does not open a fence. On failure the open-epoch list is unchanged.
+
+`end_frame` checks, in order. Not initialized is `InvalidArgument`. Otherwise the owned ring completes that fence. On failure no GL name is deleted. On success that epoch is no longer open, and every queued GL name whose ring `resolve` is now `StaleHandle` is deleted. A second `end_frame` on a fence that is already closed is `Ok`.
+
+`create_texture` checks, in order. On failure `out` is unchanged and no handle is issued. A GL name created for a failed attempt is deleted before return.
+
+1. Not initialized is `InvalidArgument`.
+2. `width == 0` or `height == 0` is `InvalidArgument`.
+3. `format` other than `Rgba8Unorm`, `Rgba8Srgb`, or `Rgba8Normal` is `InvalidArgument`.
+4. The texture table is full is `OutOfCapacity`.
+5. A loader pointer this call needs is null is `BackendFailure`.
+6. `width` or `height` greater than `GL_MAX_TEXTURE_SIZE` is `InvalidArgument`. A query failure is `BackendFailure`.
+7. `glGenTextures` or `glTexImage2D` fails is `BackendFailure`.
+
+On success the texture is `GL_TEXTURE_2D` storage with no pixels. `Rgba8Unorm` and `Rgba8Normal` use `GL_RGBA8`. `Rgba8Srgb` uses `GL_SRGB8_ALPHA8`. The texel format is `GL_RGBA` / `GL_UNSIGNED_BYTE`. Min and mag filters are `GL_NEAREST`. Wrap S and T are `GL_CLAMP_TO_EDGE`. The previous `GL_TEXTURE_BINDING_2D` is restored. `out` is the live pair. The GL name is non-zero.
+
+`upload_texture` checks, in order. On failure the handle stays live. A check that does not call GL leaves texels unchanged.
+
+1. Not initialized is `InvalidArgument`.
+2. The handle is stale is `StaleHandle`. Generation `0`, an index outside the table, a free slot, and a mismatched generation are stale.
+3. `pixels == nullptr` is `InvalidArgument`.
+4. `width` or `height` differs from the texture is `InvalidArgument`.
+5. `stride_bytes` is smaller than `width * 4`, is not a multiple of 4, or the row length does not fit in `GLint`, is `InvalidArgument`. A byte-size product that does not fit in `uint32_t` is `InvalidArgument`.
+6. A loader pointer this call needs is null is `BackendFailure`.
+7. `glTexSubImage2D` fails is `BackendFailure`.
+
+On success every texel is replaced. `GL_UNPACK_ALIGNMENT` is set to 1 for the call and restored. `GL_UNPACK_ROW_LENGTH` is `stride_bytes / 4` and is restored. The previous texture binding is restored.
+
+`create_buffer` checks, in order. On failure `out` is unchanged.
+
+1. Not initialized is `InvalidArgument`.
+2. `size_bytes == 0` is `InvalidArgument`.
+3. `use` other than `Vertex`, `Index`, or `Uniform` is `InvalidArgument`.
+4. The buffer table is full is `OutOfCapacity`.
+5. A loader pointer this call needs is null is `BackendFailure`.
+6. `glGenBuffers` or `glBufferData` fails is `BackendFailure`. The name is deleted.
+
+On success the target is `GL_ARRAY_BUFFER`, `GL_ELEMENT_ARRAY_BUFFER`, or `GL_UNIFORM_BUFFER`. Usage is `GL_DYNAMIC_DRAW`. Storage is allocated with a null data pointer. The previous binding for that target is restored. `out` is the live pair.
+
+`write_buffer` checks, in order. On failure the handle stays live. A check that does not call GL leaves bytes unchanged.
+
+1. Not initialized is `InvalidArgument`.
+2. The handle is stale is `StaleHandle`.
+3. `offset` greater than `size_bytes`, or `size` greater than `size_bytes - offset`, is `InvalidArgument`.
+4. `size > 0` and `data == nullptr` is `InvalidArgument`.
+5. `size == 0` is `Ok`. `data` is not read. GL is not called.
+6. A loader pointer this call needs is null is `BackendFailure`.
+7. `glBufferSubData` fails is `BackendFailure`.
+
+On success those bytes are replaced. The previous binding is restored.
+
+`create_pipeline(desc, out)` compiles the backend builtin vertex and fragment source. `create_pipeline(desc, vertex_source, fragment_source, out)` compiles those strings. The builtin strings are non-null. Both check, in order. On failure `out` is unchanged and no handle is issued. Every shader name and every program name created for that attempt is deleted before return.
+
+1. Not initialized is `InvalidArgument`.
+2. `blend` other than `Opaque`, `Alpha`, or `Premultiplied` is `InvalidArgument`. No shader is created.
+3. `vertex_source == nullptr` or `fragment_source == nullptr` is `InvalidArgument`. No shader is created.
+4. The pipeline table is full is `OutOfCapacity`. No shader is created.
+5. A loader pointer this call needs is null is `BackendFailure`.
+6. A shader name of 0, a compile failure, a program name of 0, or a link failure is `BackendFailure`.
+
+On success the GL name is a program object. It is not a separate program-pipeline object. The shaders are detached and deleted. The program stays. The blend is stored. `glBlendFunc` is not called. The builtin source is a 4.1 core vertex shader that writes `gl_Position` and a fragment shader that writes a constant color. It links. All three blends use that source and store their own blend. The lighting shader is a later task.
+
+`destroy_texture`, `destroy_buffer`, and `destroy_pipeline` check, in order.
+
+1. Not initialized is `InvalidArgument`.
+2. The handle is stale is `StaleHandle`. A second destroy of the same pair is `StaleHandle`.
+3. An open frame fence exists. The pair is queued on the owned ring for the newest open epoch. The GL name stays allocated. The handle slot is then retired, so a later device call with that pair is `StaleHandle`, while `frame_ring().resolve` on that pair stays `Ok` until that fence completes. The queue cannot grow is `OutOfMemory`, and the handle stays live.
+4. No frame fence is open. The GL name is deleted, then the slot is retired. A delete error is `BackendFailure` and the handle stays live.
+
+`end_frame` deletes a queued name only once `frame_ring().resolve` for that pair is `StaleHandle`. Completing an older epoch does not delete a name queued on a newer open epoch. The destructor deletes live names and queued names even if a fence is still open.
+
+`texture_name`, `buffer_name`, `pipeline_name`, and `pipeline_blend` check, in order. Not initialized is `InvalidArgument`. A stale handle is `StaleHandle` and `out` is unchanged. On success `out` is the GL name or the stored blend. A name query after `destroy_*` is `StaleHandle` even while the queued GL name still exists.
+
+`frame_ring` returns the owned ring. Before `init` that ring is not initialized.
+
+`submit` returns `Unsupported` and does not read the stream, whether or not the device is initialized.
+
+A call that invokes GL drains `glGetError` before that work and again before it returns. `Ok` leaves the flag clear. `BackendFailure` from that work also leaves the flag clear. The status is the error. A check that returns before any GL call does not drain the flag.
+
+`glGetError` after each `Ok` is `GL_NO_ERROR`.
 
 ## Platform
 
@@ -1217,6 +1435,8 @@ ECS tests build an ECSFramework `World`, run Late, and compare `command_hash` to
 Backend tests create an offscreen GL 4.1 core context and read pixels with `glReadPixels`. Window tests open a hidden window, `poll`, and `destroy`. They run when a display is available. On Linux that is `DISPLAY` or Xvfb. When `DISPLAY` is unset they skip, and a window create with no display returns `BackendFailure` rather than aborting. Window tests do not create a GL context. The context test creates a 64 by 64 offscreen context, calls `make_current`, and reads `glGetString(GL_VERSION)` and `GL_RENDERER`. It does not read pixels. A context create with no display returns `BackendFailure`. When the display is unset, or a 4.1 core context cannot be created, that success test skips. `LIBGL_ALWAYS_SOFTWARE=1` asks Mesa for llvmpipe. The test then requires `llvmpipe` in `GL_RENDERER`.
 
 The loader test runs the generator twice and compares the bytes. It reads the generated header: `glCreateShader` is present and a 4.3-only name (`glDispatchCompute`) is not. A null getter is `InvalidArgument`. A missing entry point is `Unsupported` and does not change pointers. With no current context, `load_functions()` is `Unsupported`. That case does not need a display. After `make_current` on the 64 by 64 offscreen context, `load_functions()` is `Ok` and `glCreateShader` creates a vertex shader. That success path skips when the display is unset or a 4.1 core context cannot be created. `LIBGL_ALWAYS_SOFTWARE=1` still requires `llvmpipe` in `GL_RENDERER`.
+
+Device tests construct a `GlDevice` on that same offscreen context after `load_functions`. Argument checks (a zero-size texture, a bad enumerator, capacity 0, a stale handle, `frames_in_flight` of 0 and of 5) do not need a display. Create, upload, write, and shader compile or link tests skip when the display is unset or a 4.1 core context cannot be created. `LIBGL_ALWAYS_SOFTWARE=1` still requires `llvmpipe` in `GL_RENDERER`. A second destroy of the same handle is `StaleHandle`. `glGetError` is clear after `Ok`. A compile or link failure is `BackendFailure` and deletes every shader and program name from that attempt.
 
 Linux, verified on the development VM (Mesa 25.2.8, llvmpipe LLVM 20.1.2):
 

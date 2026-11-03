@@ -1,8 +1,11 @@
 #pragma once
 
 #include <rf/core/EBlendMode.hpp>
+#include <rf/core/EBufferUse.hpp>
 #include <rf/core/ECommandType.hpp>
 #include <rf/core/EStatus.hpp>
+#include <rf/core/ETextureFormat.hpp>
+#include <rf/core/buffer_desc.hpp>
 #include <rf/core/buffer_handle.hpp>
 #include <rf/core/build_commands.hpp>
 #include <rf/core/build_desc.hpp>
@@ -10,6 +13,7 @@
 #include <rf/core/camera.hpp>
 #include <rf/core/camera_matrices.hpp>
 #include <rf/core/command_stream.hpp>
+#include <rf/core/device.hpp>
 #include <rf/core/draw_sprites_command.hpp>
 #include <rf/core/frame_ring.hpp>
 #include <rf/core/frame_ring_desc.hpp>
@@ -18,14 +22,19 @@
 #include <rf/core/material_desc.hpp>
 #include <rf/core/material_handle.hpp>
 #include <rf/core/module_info.hpp>
+#include <rf/core/pipeline_desc.hpp>
 #include <rf/core/pipeline_handle.hpp>
 #include <rf/core/render_scene.hpp>
 #include <rf/core/sort_key.hpp>
 #include <rf/core/sprite_instance.hpp>
 #include <rf/core/sprite_key.hpp>
+#include <rf/core/texture_desc.hpp>
 #include <rf/core/texture_handle.hpp>
+#include <rf/core/texture_upload.hpp>
 #include <rf/ecs/extract.hpp>
 #include <rf/ecs/module_info.hpp>
+#include <rf/gl/gl_device.hpp>
+#include <rf/gl/gl_device_desc.hpp>
 #include <rf/gl/module_info.hpp>
 #include <rf/macros.hpp>
 #include <rf/platform/EEventType.hpp>

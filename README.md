@@ -54,4 +54,6 @@ Core and ECS tests are headless and assert on the command stream. Window tests o
 
 Context tests create an offscreen OpenGL 4.1 core context. On Linux that is a GLX pbuffer. They skip when `DISPLAY` is unset or when a 4.1 core context cannot be created. A context create with no display returns `BackendFailure`. Set `LIBGL_ALWAYS_SOFTWARE=1` so Mesa uses llvmpipe. The test then requires `llvmpipe` in `GL_RENDERER`.
 
+Device tests create textures, buffers, and pipelines on that offscreen context. Checks that only reject a bad description, a stale handle, or a bad frame count do not need a display. Create, upload, and shader tests skip when `DISPLAY` is unset or a 4.1 core context cannot be created.
+
 The GL loader sources `src/gl/generated/gl_functions.hpp` and `gl_functions.cpp` are committed. Configure and build do not run `tools/gen_gl_loader.py` and do not download the registry. The pins are `tools/khronos/gl.xml`, `glx.xml`, and `wgl.xml` (Apache-2.0), with the upstream URL and SHA-256 in `tools/gl_loader.lock`. Regenerate by hand, when that pin changes, with `python3 tools/gen_gl_loader.py`. That command needs `clang-format` on `PATH`. The loader is not a public header.

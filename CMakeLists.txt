@@ -42,6 +42,7 @@ find_package(Threads REQUIRED)
 add_library(Rendering.Core STATIC
     src/core/build_commands.cpp
     src/core/camera_matrices.cpp
+    src/core/device.cpp
     src/core/frame_ring.cpp
     src/core/command_stream.cpp
     src/core/module_info.cpp
@@ -52,6 +53,7 @@ add_library(Rendering.ECS STATIC
     src/ecs/module_info.cpp)
 set(RF_GL_PLATFORM_SOURCES
     src/gl/generated/gl_functions.cpp
+    src/gl/gl_device.cpp
     src/gl/platform/event_queue.cpp
     src/gl/platform/gl_context.cpp
     src/gl/platform/gl_version.cpp

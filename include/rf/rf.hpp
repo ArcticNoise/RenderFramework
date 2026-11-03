@@ -1,10 +1,17 @@
 #pragma once
 
 #include <rf/core/EBlendMode.hpp>
+#include <rf/core/ECommandType.hpp>
 #include <rf/core/EStatus.hpp>
 #include <rf/core/buffer_handle.hpp>
+#include <rf/core/build_commands.hpp>
+#include <rf/core/build_desc.hpp>
+#include <rf/core/build_stats.hpp>
 #include <rf/core/camera.hpp>
 #include <rf/core/camera_matrices.hpp>
+#include <rf/core/command_stream.hpp>
+#include <rf/core/draw_sprites_command.hpp>
+#include <rf/core/gpu_sprite_instance.hpp>
 #include <rf/core/material_desc.hpp>
 #include <rf/core/material_handle.hpp>
 #include <rf/core/module_info.hpp>

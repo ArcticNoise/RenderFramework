@@ -24,6 +24,7 @@
 #include <rf/core/sprite_instance.hpp>
 #include <rf/core/sprite_key.hpp>
 #include <rf/core/texture_handle.hpp>
+#include <rf/ecs/extract.hpp>
 #include <rf/ecs/module_info.hpp>
 #include <rf/gl/module_info.hpp>
 #include <rf/macros.hpp>

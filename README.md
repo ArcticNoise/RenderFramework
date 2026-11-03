@@ -26,7 +26,7 @@ Warnings are errors. The libraries compile without exceptions and without RTTI. 
 | `Rendering.ECS` | Reads an ECSFramework world and fills a `RenderScene`. |
 | `Rendering.Backend.OpenGL` | OpenGL 4.1 core, plus the window, input, and context layer. |
 
-Public headers are under `include/rf/`. `include/rf/rf.hpp` includes them.
+Public headers are under `include/rf/`. `include/rf/rf.hpp` includes every public header that does not include `<ecs/...>`. `include/rf/ecs/sprite_renderer.hpp`, `scene_binding.hpp`, and `extract_sprites.hpp` include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. `extract.hpp` is in the umbrella.
 
 ## ECSFramework
 

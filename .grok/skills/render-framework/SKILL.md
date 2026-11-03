@@ -7,7 +7,7 @@ description: Public API of the rf render framework. Read this before including h
 
 C++20 static libraries. Namespace root `rf`. Public headers are only under `include/rf/`. The umbrella is `include/rf/rf.hpp`.
 
-This document matches the `rf` headers. Lights, the backend, and ECS extraction are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, and the frame ring below are. The ECS calls in `docs/design.md` match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
+This document matches the `rf` headers. Lights and the backend are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, and ECS extraction below are. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
 
 ## Libraries
 
@@ -534,6 +534,76 @@ The header includes `frame_slot.hpp` and `EStatus.hpp` and forward-declares `Fra
 `frames_in_flight` must be `1..4`. `0` and `5` are `InvalidArgument`. Epoch `n` uses slot `n % frames_in_flight`. The first selected epoch is `0`. Later epochs do not skip and do not go backwards. Reselecting the latest epoch returns its slot and does not change it. A slot whose fence is still open cannot be taken by the next epoch: `select` returns `OutOfCapacity` and leaves `slot_index` unchanged. `complete_fence` is the latch that retires queue entries for that epoch. A GPU resource destroyed while that epoch is still open stays live (`resolve` is `Ok`) until the fence signals, then `resolve` is `StaleHandle`. The queue is ordered by ascending epoch. Equal epochs keep insertion order. Handle index is not the order. The same kind, index, generation, and epoch is not queued twice. A second open epoch can queue the same resource again, and `resolve` stays `Ok` until every entry is retired. `TextureHandle`, `BufferHandle`, and `PipelineHandle` are the queued kinds. Generation `0` cannot be destroyed. `init` of an already initialized ring is `InvalidArgument` and leaves it unchanged. On failure, output parameters are unchanged.
 
 `init` checks, in order: `frames_in_flight` outside `1..4` is `InvalidArgument`; `frames_in_flight > 1` and `instance_capacity > uint32_max / (frames_in_flight - 1)` is `InvalidArgument`; already initialized is `InvalidArgument`. On success slot `i` stores offset `i * instance_capacity` and the desc capacity. `instance_capacity == 0` is valid.
+
+## ECS extraction
+
+`SpriteRenderer`, `SceneBinding`, and `ExtractSprites` are registered with `register_component` / `register_system`, then `build`, then `update(dt)`. The headers specialize `ecs::ComponentTraits` and declare the system members directly. `ECS_COMPONENT` is ill-formed inside `namespace rf::ecs`. `ECS_COMPONENT(rf::ecs::SpriteRenderer)` would register the name `"rf::ecs::SpriteRenderer"`. `ECS_SYSTEM` expands to `ecs::EPhase`, which inside `namespace rf::ecs` names `rf::ecs` rather than the ECSFramework namespace. Tests call `register_component` and do not repeat the macros.
+
+### Sprite renderer
+
+`include/rf/ecs/sprite_renderer.hpp`
+
+```cpp
+struct SpriteRenderer
+{
+    float x, y;
+    float rotation;
+    float scale_x, scale_y;
+    float width, height;
+    float uv_rect[4];
+    float color[4];
+    std::uint32_t layer;
+    rf::core::MaterialHandle material;
+};
+```
+
+The header includes `material_handle.hpp` and `<ecs/ComponentTraits.hpp>`. `ComponentTraits<SpriteRenderer>::name()` is `"SpriteRenderer"`. `flags()` is `EComponentFlags::None`. There are no default member initializers. Value-initialization zeroes every field. The header `static_assert`s trivial copy and trivial destruction.
+
+### Scene binding
+
+`include/rf/ecs/scene_binding.hpp`
+
+```cpp
+struct SceneBinding
+{
+    rf::core::RenderScene* scene;
+};
+```
+
+The header forward-declares `RenderScene`. `ComponentTraits<SceneBinding>::name()` is `"SceneBinding"`. `flags()` is `EComponentFlags::Singleton`. There is no default member initializer. Value-initialization stores a null `scene`. The header `static_assert`s trivial copy and trivial destruction. Store it with `set_singleton` / `singleton` / `singleton_mut`, not on an entity. `singleton<SceneBinding>()` is a declared read: `SceneBinding` is in `ExtractSprites`'s `Reads`. A missing singleton is a null pointer and is not `IsSingleton`.
+
+### Extract sprites
+
+`include/rf/ecs/extract_sprites.hpp`
+
+```cpp
+struct ExtractSprites
+{
+    static constexpr const char* ecs_name = "ExtractSprites";
+    static constexpr ::ecs::EPhase phase = ::ecs::EPhase::Late;
+
+    using Reads = ::ecs::Reads<SpriteRenderer, SceneBinding>;
+    using Writes = ::ecs::Writes<>;
+    using Excludes = ::ecs::Excludes<>;
+    using DependsOn = ::ecs::DependsOn<>;
+
+    void update(::ecs::SystemContext& ctx);
+};
+```
+
+The header includes the two component headers and forward-declares `SystemContext`. `phase` is `EPhase::Late`. `DependsOn` is empty. `update` ignores `ctx.dt()`. It reads `singleton<SceneBinding>()`. A null singleton or a null `scene` pointer writes nothing and returns. Otherwise it calls `extract`. `update` is `void`, so a failure from `extract` does not change the ECS frame status. The scene stays unchanged on that failure.
+
+### Extract
+
+`include/rf/ecs/extract.hpp`
+
+```cpp
+rf::core::EStatus extract(::ecs::World& world, rf::core::RenderScene& scene);
+```
+
+The header forward-declares `ecs::World` and `RenderScene`. It does not include `<ecs/...>`. `extract` queries every live `SpriteRenderer` with `world.query<const SpriteRenderer>()`. Inside `ExtractSprites::update` that query is the system's declared read. It copies each component field onto the same `SpriteInstance` field and copies `entity.index` then `entity.generation` into the tie-break. The copy keeps float bits, including `-0` and non-finite values. It does not validate materials or finiteness. It writes `scene.sprites` from index 0 and orders that prefix with `std::stable_sort` by `(entity_index, entity_generation)` on the calling thread. It does not read or write `camera` or the material arrays, and it does not allocate the sprite array. `std::stable_sort` may allocate a temporary and frees it before return.
+
+Checks, in order: a live count greater than `sprite_capacity` is `OutOfCapacity` (capacity `0` rejects a count of `1` before a null `sprites` pointer is considered); a live count greater than 0 and `sprites == nullptr` is `InvalidArgument`. On failure the scene is unchanged. An empty query returns `Ok`, sets `sprite_count` to 0, and does not write sprite elements. Success sets `sprite_count` to the live count. Elements at indexes greater than or equal to that count are left unchanged. A caller may call `extract` without `update`. The scene argument is the one that is filled. `command_hash` is not `World::state_hash()`.
 
 ## Version
 

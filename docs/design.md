@@ -946,7 +946,7 @@ struct SpriteRenderer
 };
 ```
 
-`ECS_COMPONENT(SpriteRenderer)` in the caller's registration headers. Tests in this repo may call `register_component` directly after that specialization.
+`sprite_renderer.hpp` specializes `ecs::ComponentTraits<SpriteRenderer>` so `name()` is `"SpriteRenderer"` and `flags()` is `EComponentFlags::None`. That is the result of `ECS_COMPONENT(SpriteRenderer)`. The macro is not invoked in the header. It is ill-formed inside `namespace rf::ecs`, because the explicit specialization must be declared in a namespace that encloses `ecs`. `ECS_COMPONENT(rf::ecs::SpriteRenderer)` would register the name `"rf::ecs::SpriteRenderer"`, and access errors use the registered name (`"ExtractSprites read SceneBinding"`). The header `static_assert`s trivial copy and trivial destruction. There are no default member initializers. Value-initialization zeroes every field. Tests call `register_component` and do not repeat the macro.
 
 `include/rf/ecs/scene_binding.hpp`
 
@@ -957,7 +957,7 @@ struct SceneBinding
 };
 ```
 
-`ECS_COMPONENT_SINGLETON(SceneBinding)`.
+`scene_binding.hpp` specializes `ecs::ComponentTraits<SceneBinding>` so `name()` is `"SceneBinding"` and `flags()` is `EComponentFlags::Singleton`. That is the result of `ECS_COMPONENT_SINGLETON(SceneBinding)`, under the same constraint as `SpriteRenderer`. The header `static_assert`s trivial copy and trivial destruction. There is no default member initializer. Value-initialization stores a null `scene`.
 
 `SystemContext` does not carry a caller pointer. A system is default-constructible and its only argument is `ecs::SystemContext&`. The context methods are `world()`, `dt()`, `frame()`, `each`, `create`, `destroy`, `add`, and `remove`. `RenderScene` is caller-owned storage, not an ECS component, so the Late system cannot see it unless the world holds a pointer. `SceneBinding` is that pointer, stored with `set_singleton` / `singleton` / `singleton_mut`, not on an entity. `singleton<T>()` and `singleton_mut<T>()` return `const T*` and `T*`. Both are null when the singleton is absent. `add<T>(entity)` on a singleton type returns `IsSingleton`. `set_singleton` on a type that is not a singleton returns `NotSingleton`. A second `set_singleton` replaces the previous bytes, so there is not a second binding to reject.
 
@@ -968,16 +968,19 @@ A singleton used as a query term matches nothing (`count() == 0`, `each` does no
 ```cpp
 struct ExtractSprites
 {
-    ECS_SYSTEM(ExtractSprites, ecs::EPhase::Late);
+    static constexpr const char* ecs_name = "ExtractSprites";
+    static constexpr ::ecs::EPhase phase = ::ecs::EPhase::Late;
 
-    using Reads = ecs::Reads<SpriteRenderer, SceneBinding>;
-    using Writes = ecs::Writes<>;
-    using Excludes = ecs::Excludes<>;
-    using DependsOn = ecs::DependsOn<>;
+    using Reads = ::ecs::Reads<SpriteRenderer, SceneBinding>;
+    using Writes = ::ecs::Writes<>;
+    using Excludes = ::ecs::Excludes<>;
+    using DependsOn = ::ecs::DependsOn<>;
 
-    void update(ecs::SystemContext& ctx);
+    void update(::ecs::SystemContext& ctx);
 };
 ```
+
+Those members are what `ECS_SYSTEM(ExtractSprites, ecs::EPhase::Late)` expands to. The macro is not used. Inside `namespace rf::ecs`, the macro's `ecs::EPhase` looks up `rf::ecs`, not the ECSFramework namespace. The leading `::` names that namespace. `register_system` still reads `ecs_name`, `phase`, `Reads`, `Writes`, `Excludes`, and `DependsOn`.
 
 `EPhase::Late` is the presentation phase. `DependsOn<>` stays empty until a transform system type exists. Gameplay writes run in `EPhase::Update`, which happens-before Late. `update` ignores `ctx.dt()`.
 
@@ -1009,17 +1012,23 @@ inline constexpr Entity kNullEntity{};
 `include/rf/ecs/extract.hpp`
 
 ```cpp
-rf::core::EStatus extract(ecs::World& world, rf::core::RenderScene& scene);
+rf::core::EStatus extract(::ecs::World& world, rf::core::RenderScene& scene);
 ```
 
-`ExtractSprites::update` calls `extract` with the `RenderScene` from the singleton. A caller may also call `extract` after `world.update` returns. `extract`:
+`ExtractSprites::update` calls `extract` with the `RenderScene` from the singleton. A caller may also call `extract` after `world.update` returns. `update` reads `singleton<SceneBinding>()`. A null singleton or a null `scene` pointer writes nothing and returns. `update` ignores `ctx.dt()`. `update` is `void`, so `extract`'s status does not become the ECS frame status. The scene stays unchanged when `extract` fails, and a caller that needs the status calls `extract` directly.
 
-- queries every live `SpriteRenderer` (`world.query<const SpriteRenderer>()` outside a system, or the `each` above inside one)
-- copies `entity.index` and `entity.generation` into the sprite tie-break
-- writes `SpriteInstance` values into `scene.sprites`
-- orders that write by `(entity_index, entity_generation)` on the calling thread
-- returns `OutOfCapacity` when the scene cannot hold every sprite
-- returns `Ok` and writes zero sprites when the query is empty
+`extract`:
+
+- queries every live `SpriteRenderer` with `world.query<const SpriteRenderer>()`. Inside `ExtractSprites::update` that query is the system's declared read. Outside a system it is the same query
+- copies each `SpriteRenderer` field onto the same field of a `SpriteInstance`, and copies `entity.index` and `entity.generation` into the tie-break. The copy keeps the float bits, including `-0` and non-finite values. `extract` does not validate materials or finiteness
+- writes those values into `scene.sprites` starting at index 0
+- orders that write by `(entity_index, entity_generation)` with `std::stable_sort` on the calling thread
+- does not read or write `camera` or the material arrays
+- does not allocate the sprite array. `std::stable_sort` may allocate a temporary and frees it before return
+- returns `OutOfCapacity` when the live count is greater than `sprite_capacity`, and leaves the scene unchanged. Capacity `0` rejects a live count of `1` before a null `sprites` pointer is considered
+- returns `InvalidArgument` when the live count is greater than 0 and `sprites == nullptr`, and leaves the scene unchanged
+- returns `Ok` and sets `sprite_count` to 0 when the query is empty. It does not write sprite elements
+- returns `Ok` and sets `sprite_count` to the live count after a successful write. Elements at indexes greater than or equal to that count are left unchanged
 
 Outside `update`, structural changes inside `query().each()` are deferred until the outermost iteration returns. Extraction only reads, so it records no commands. A stale entity is not visited. A test destroys an entity, recycles the index with a new generation, and checks that the tie key uses the new generation.
 

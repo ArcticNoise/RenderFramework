@@ -46,7 +46,10 @@ add_library(Rendering.Core STATIC
     src/core/command_stream.cpp
     src/core/module_info.cpp
     src/core/render_scene.cpp)
-add_library(Rendering.ECS STATIC src/ecs/module_info.cpp)
+add_library(Rendering.ECS STATIC
+    src/ecs/extract.cpp
+    src/ecs/extract_sprites.cpp
+    src/ecs/module_info.cpp)
 add_library(Rendering.Backend.OpenGL STATIC src/gl/module_info.cpp)
 
 foreach(target Rendering.Core Rendering.ECS Rendering.Backend.OpenGL)

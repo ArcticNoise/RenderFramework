@@ -118,7 +118,7 @@ The CPU-side slot table that issues those pairs is a test double, not a public t
 
 ### Material
 
-`include/rf/core/material_desc.hpp`
+`include/rf/core/EBlendMode.hpp`
 
 ```cpp
 enum class EBlendMode : std::uint8_t
@@ -127,19 +127,23 @@ enum class EBlendMode : std::uint8_t
     Alpha,
     Premultiplied,
 };
+```
 
+`include/rf/core/material_desc.hpp`
+
+```cpp
 struct MaterialDesc
 {
-    TextureHandle albedo;
-    TextureHandle normal;
-    EBlendMode blend;
-    float alpha_cutoff;
+    TextureHandle albedo{};
+    TextureHandle normal{};
+    EBlendMode blend = EBlendMode::Opaque;
+    float alpha_cutoff = 0.0f;
 };
 ```
 
-`alpha_cutoff` is `0` when cutout is off. A material stores the desc plus its handle. Sprites reference the material. They do not copy the texture handles.
+`alpha_cutoff` is `0` when cutout is off. A default desc has an empty albedo, an empty normal, `Opaque`, and `alpha_cutoff == 0`. That default is not a valid material: the normal is missing. A material is the desc stored in the caller-owned scene array plus the `MaterialHandle` that `fill_materials` writes. Sprites reference that handle. They do not copy the texture handles.
 
-A missing normal (`generation == 0`) is rejected with `EStatus::InvalidArgument` at material create time. The open-questions section records the alternative.
+A missing normal (`generation == 0`) is rejected with `EStatus::InvalidArgument` by `fill_materials`. Index `0` with generation `1` is a present normal. An empty albedo is allowed. The open-questions section records the alternative for a missing normal.
 
 ### Sprite
 
@@ -148,27 +152,27 @@ A missing normal (`generation == 0`) is rejected with `EStatus::InvalidArgument`
 ```cpp
 struct SpriteInstance
 {
-    float x;
-    float y;
-    float rotation;
-    float scale_x;
-    float scale_y;
-    float width;
-    float height;
-    float uv_rect[4];
-    float color[4];
-    std::uint32_t layer;
-    MaterialHandle material;
-    std::uint32_t entity_index;
-    std::uint32_t entity_generation;
+    float x = 0.0f;
+    float y = 0.0f;
+    float rotation = 0.0f;
+    float scale_x = 0.0f;
+    float scale_y = 0.0f;
+    float width = 0.0f;
+    float height = 0.0f;
+    float uv_rect[4]{};
+    float color[4]{};
+    std::uint32_t layer = 0;
+    MaterialHandle material{};
+    std::uint32_t entity_index = 0;
+    std::uint32_t entity_generation = 0;
 };
 ```
 
-The pivot is the center. `width` and `height` are the size in world units before scale. `rotation` is radians, counterclockwise, y-up. `uv_rect` is `u0, v0, u1, v1`. `color` is a linear RGBA multiplier. `entity_index` and `entity_generation` are the tie-break. Both are `0` when the sprite did not come from an entity. That pair is `ecs::kNullEntity`. A live entity can also have generation `0` on its first life, and its index is never `0`, so generation `0` alone is not an empty entity. Core does not know what an entity is beyond those two integers.
+A default sprite is zeroed, including an empty material handle and tie-break `{0, 0}`. The pivot is the center. `width` and `height` are the size in world units before scale. `rotation` is radians, counterclockwise, y-up. `uv_rect` is `u0, v0, u1, v1`. `color` is a linear RGBA multiplier. `entity_index` and `entity_generation` are the tie-break. Both are `0` when the sprite did not come from an entity. That pair is `ecs::kNullEntity`. A live entity can also have generation `0` on its first life, and its index is never `0`, so generation `0` alone is not an empty entity. Core does not know what an entity is beyond those two integers.
 
 ### Light
 
-`include/rf/core/light.hpp`
+`include/rf/core/ELightType.hpp`
 
 ```cpp
 enum class ELightType : std::uint8_t
@@ -178,7 +182,11 @@ enum class ELightType : std::uint8_t
     Point,
     Spot,
 };
+```
 
+`include/rf/core/light.hpp`
+
+```cpp
 struct Light
 {
     ELightType type;
@@ -219,14 +227,18 @@ struct Camera
     float clear_b;
     float clear_a;
 };
+```
 
+`include/rf/core/camera_matrices.hpp`
+
+```cpp
 struct CameraMatrices
 {
     float clip[16];
 };
 ```
 
-World and window are y-up. `aspect` is width divided by height. `half_extent_y` is half the visible world height. The orthographic matrix is column-major, 16 floats, computed by `camera_matrices(const Camera&)`. A zero `aspect`, a zero `half_extent_y`, or a zero viewport extent is `InvalidArgument`.
+World and window are y-up. `aspect` is width divided by height. `half_extent_y` is half the visible world height. The orthographic matrix is column-major, 16 floats, computed by `camera_matrices(const Camera&)`. A zero `aspect`, a zero `half_extent_y`, or a zero viewport extent is `InvalidArgument`. `Camera` and `camera_matrices` are the camera-matrix task. They are not part of material and sprite storage.
 
 ## Scene and commands
 
@@ -235,20 +247,46 @@ World and window are y-up. `aspect` is width divided by height. `half_extent_y` 
 ```cpp
 struct RenderScene
 {
-    Camera camera;
-    SpriteInstance* sprites;
-    std::uint32_t sprite_count;
-    std::uint32_t sprite_capacity;
-    Light* lights;
-    std::uint32_t light_count;
-    std::uint32_t light_capacity;
-    MaterialDesc* materials;
-    std::uint32_t material_count;
-    std::uint32_t material_capacity;
+    SpriteInstance* sprites = nullptr;
+    std::uint32_t sprite_count = 0;
+    std::uint32_t sprite_capacity = 0;
+    MaterialDesc* materials = nullptr;
+    std::uint32_t material_count = 0;
+    std::uint32_t material_capacity = 0;
 };
+
+EStatus fill_materials(
+    RenderScene& scene,
+    const MaterialDesc* source,
+    std::uint32_t count,
+    MaterialHandle* handles);
+
+EStatus fill_sprites(RenderScene& scene, const SpriteInstance* source, std::uint32_t count);
 ```
 
-The caller owns the storage. Core does not allocate the scene. `build_commands` reads it and does not retain the pointers.
+The caller owns the storage. A default scene is empty: null arrays and zero counts. Core does not allocate the scene. `fill_materials` and `fill_sprites` write into the arrays the caller provided and do not call `operator new` or `malloc`, and do not use a container that grows. `build_commands` reads the scene and does not retain the pointers. `MaterialDesc`, `SpriteInstance`, and `RenderScene` are trivially copyable and trivially destructible.
+
+`Camera camera` is not a member yet. The camera-matrix task inserts it as the first member. `Light* lights`, `light_count`, and `light_capacity` are not members yet. They are inserted between the sprite span and the material span when `Light` is added. Those fields are omitted so this storage does not take on that task or that record.
+
+On failure, both functions leave `sprite_count` or `material_count`, the destination prefix, and `handles` unchanged. The source range and the destination prefix must not overlap.
+
+`fill_materials` is material create for one count or many, all or nothing. It checks in this order:
+
+1. `count > 0` and `source == nullptr` is `InvalidArgument`.
+2. Any `source[i].normal.generation == 0` is `InvalidArgument`. The caller provides `count` readable elements, including when the count does not fit.
+3. `count > material_capacity` is `OutOfCapacity`. Capacity `0` rejects a count of `1`.
+4. `count > 0` and `materials == nullptr` is `InvalidArgument`.
+5. `count > 0` and `handles == nullptr` is `InvalidArgument`.
+
+On success it copies each desc into `materials[i]`, writes `MaterialHandle{i, 1}` into `handles[i]`, and sets `material_count = count`. Generation `1` is the first live generation. This storage has no per-slot destroy, so a later fill of the same index issues generation `1` again. Count `0` sets `material_count` to `0` and does not read `source` or `handles`. Counts `0`, `1`, and many, and a count equal to capacity, are valid. A count one past capacity leaves the previous fill in place.
+
+`fill_sprites` checks in this order:
+
+1. `count > sprite_capacity` is `OutOfCapacity`. Capacity `0` rejects the first sprite (`count == 1`) before a null `source` is considered.
+2. `count > 0` and `source == nullptr` is `InvalidArgument`.
+3. `count > 0` and `sprites == nullptr` is `InvalidArgument`.
+
+On success it copies each sprite into `sprites[i]` by assignment and sets `sprite_count = count`. The copy keeps `-0`. Non-finite sprite floats are not rejected here. Count `0` sets `sprite_count` to `0` and does not read or write sprite elements. Counts `1` and many fill the caller array. A second fill of the same source into a different array matches the first. The previous `sprite_count` is not a write offset: the fill starts at index `0`.
 
 `include/rf/core/command_stream.hpp`
 

@@ -10,7 +10,9 @@
 #include <rf/core/module_info.hpp>
 #include <rf/core/pipeline_handle.hpp>
 #include <rf/core/render_scene.hpp>
+#include <rf/core/sort_key.hpp>
 #include <rf/core/sprite_instance.hpp>
+#include <rf/core/sprite_key.hpp>
 #include <rf/core/texture_handle.hpp>
 #include <rf/ecs/module_info.hpp>
 #include <rf/gl/module_info.hpp>

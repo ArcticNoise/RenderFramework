@@ -7,7 +7,7 @@ description: Public API of the rf render framework. Read this before including h
 
 C++20 static libraries. Namespace root `rf`. Public headers are only under `include/rf/`. The umbrella is `include/rf/rf.hpp`.
 
-This document matches the `rf` headers. Lights, the command stream, the backend, and ECS extraction are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, and the camera matrix below are. The ECS calls in `docs/design.md` match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
+This document matches the `rf` headers. Lights, the command stream, the backend, and ECS extraction are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, the camera matrix, and the sort keys below are. The ECS calls in `docs/design.md` match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
 
 ## Libraries
 
@@ -198,6 +198,100 @@ The caller owns the arrays. A default scene is a zero camera, null arrays, and z
 `fill_materials` checks in order: a null `source` when `count > 0` is `InvalidArgument`; any `normal.generation == 0` is `InvalidArgument`; `count > material_capacity` is `OutOfCapacity`; a null `materials` or a null `handles` when `count > 0` is `InvalidArgument`. On success it copies each desc into `materials[i]`, writes `MaterialHandle{i, 1}`, and sets `material_count = count`. An empty albedo is allowed. Count `0` sets `material_count` to `0` and does not read `source` or `handles`.
 
 `fill_sprites` checks in order: `count > sprite_capacity` is `OutOfCapacity` (capacity `0` rejects a count of `1` before a null source is considered); a null `source` or a null `sprites` when `count > 0` is `InvalidArgument`. On success it assigns each sprite into `sprites[i]` and sets `sprite_count = count`. The copy keeps `-0` and does not reject non-finite floats. Count `0` sets `sprite_count` to `0` and does not read or write sprite elements. The write starts at index `0`.
+
+## Sort key
+
+`include/rf/core/sort_key.hpp`
+
+```cpp
+struct SortKey
+{
+    std::uint64_t value;
+
+    constexpr bool operator==(const SortKey& other) const;
+    constexpr bool operator<(const SortKey& other) const;
+};
+
+constexpr SortKey pack_sort_key(
+    std::uint8_t pass,
+    std::uint8_t layer,
+    std::uint16_t pipeline_index,
+    std::uint16_t material_index,
+    std::uint16_t sequence);
+
+constexpr void unpack_sort_key(
+    const SortKey& key,
+    std::uint8_t& pass,
+    std::uint8_t& layer,
+    std::uint16_t& pipeline_index,
+    std::uint16_t& material_index,
+    std::uint16_t& sequence);
+
+constexpr EStatus sort_pass(EBlendMode blend, std::uint8_t& pass);
+```
+
+`pack_sort_key` writes one `uint64_t`, high bits first, and `unpack_sort_key` reads it back. Every argument fits its field. A packed key unpacks to the same five integers. A second pack of the same arguments writes the same bits. `operator==` compares `value`. `operator<` compares `value`. Both are members. There is no default member initializer. Value-initialization stores `0`. `SortKey` is trivially copyable and trivially destructible. The functions do not allocate.
+
+| Bits | Width | Field |
+| --- | --- | --- |
+| 63..56 | 8 | pass |
+| 55..48 | 8 | `layer` |
+| 47..32 | 16 | pipeline index |
+| 31..16 | 16 | material index |
+| 15..0 | 16 | sequence |
+
+`sort_pass` writes the pass byte. `Opaque` writes `0`. `Alpha` and `Premultiplied` both write `1`. Any other enumerator value is `InvalidArgument` and leaves `pass` unchanged. The low 16 bits are the sequence, so two batches with two sequences differ there. The field holds `0` through `65535`.
+
+## Sprite key
+
+`include/rf/core/sprite_key.hpp`
+
+```cpp
+struct SpriteKey
+{
+    std::uint64_t hi;
+    std::uint64_t lo;
+
+    constexpr bool operator==(const SpriteKey& other) const;
+    constexpr bool operator<(const SpriteKey& other) const;
+};
+
+constexpr SpriteKey pack_sprite_key(
+    std::uint8_t pass,
+    std::uint8_t layer,
+    std::uint16_t pipeline_index,
+    std::uint32_t material_index,
+    std::uint32_t entity_index,
+    std::uint32_t entity_generation);
+
+constexpr void unpack_sprite_key(
+    const SpriteKey& key,
+    std::uint8_t& pass,
+    std::uint8_t& layer,
+    std::uint16_t& pipeline_index,
+    std::uint32_t& material_index,
+    std::uint32_t& entity_index,
+    std::uint32_t& entity_generation);
+
+constexpr EStatus sprite_key(
+    const SpriteInstance& sprite,
+    EBlendMode blend,
+    std::uint32_t pipeline_index,
+    SpriteKey& out);
+```
+
+`operator<` compares `hi`, then `lo`. `operator==` is true when both words are equal. Both are members. `pack_sprite_key` writes the bits below and `unpack_sprite_key` reads them back. Each argument fits its field. A second pack writes the same bits. There are no default member initializers. Value-initialization stores `0`. `SpriteKey` is trivially copyable and trivially destructible. The functions do not allocate.
+
+| Word | Field |
+| --- | --- |
+| hi bits 63..56 | pass |
+| hi bits 55..48 | layer |
+| hi bits 47..32 | pipeline index |
+| hi bits 31..0 | material index |
+| lo bits 63..32 | `entity_index` |
+| lo bits 31..0 | `entity_generation` |
+
+`sprite_key` packs one sprite. The pass comes from `sort_pass(blend)`. The layer is `sprite.layer`. The pipeline index is the argument. The material index is `sprite.material.index`. The entity fields are `sprite.entity_index` and `sprite.entity_generation`. It checks, in order: a blend other than `Opaque`, `Alpha`, or `Premultiplied` is `InvalidArgument`; `sprite.layer > 255` is `InvalidArgument`; `pipeline_index > 65535` is `InvalidArgument`. On failure `out` is unchanged. Two sprites that share a pass, a layer, a pipeline, and a material index order by entity index, then generation.
 
 ## Version
 

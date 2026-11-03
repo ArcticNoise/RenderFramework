@@ -7,7 +7,7 @@ description: Public API of the rf render framework. Read this before including h
 
 C++20 static libraries. Namespace root `rf`. Public headers are only under `include/rf/`. The umbrella is `include/rf/rf.hpp`.
 
-This document matches the `rf` headers. Lights, the camera matrix, the command stream, the backend, and ECS extraction are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, and the material and sprite scene storage below are. The ECS calls in `docs/design.md` match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
+This document matches the `rf` headers. Lights, the command stream, the backend, and ECS extraction are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, and the camera matrix below are. The ECS calls in `docs/design.md` match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
 
 ## Libraries
 
@@ -125,6 +125,49 @@ struct SpriteInstance
 
 A default sprite is zeroed, including an empty material and tie-break `{0, 0}`. The pivot is the center. `width` and `height` are world units before scale. `rotation` is radians, counterclockwise, y-up. `uv_rect` is `u0, v0, u1, v1`. `color` is a linear RGBA multiplier. `entity_index` and `entity_generation` are the tie-break. The record is trivially copyable and trivially destructible.
 
+## Camera
+
+`include/rf/core/camera.hpp`
+
+```cpp
+struct Camera
+{
+    float center_x;
+    float center_y;
+    float half_extent_y;
+    float aspect;
+    std::uint32_t viewport_x;
+    std::uint32_t viewport_y;
+    std::uint32_t viewport_width;
+    std::uint32_t viewport_height;
+    float clear_r;
+    float clear_g;
+    float clear_b;
+    float clear_a;
+};
+```
+
+There are no default member initializers. Value-initialization zeroes every field. `aspect` is width divided by height. `half_extent_y` is half the visible world height. World and window are y-up. The viewport origin, a non-zero viewport extent, and `clear_*` are not matrix terms.
+
+## Camera matrices
+
+`include/rf/core/camera_matrices.hpp`
+
+```cpp
+struct CameraMatrices
+{
+    float clip[16];
+};
+
+EStatus camera_matrices(const Camera& camera, CameraMatrices& out);
+```
+
+`clip` is a column-major orthographic matrix, 16 floats. The header forward-declares `Camera`. `camera_matrices` returns `EStatus` and does not throw. On failure `out` is unchanged. Checks, in order: `aspect == 0` (including `-0`), then `half_extent_y == 0` (including `-0`), then `viewport_width == 0` or `viewport_height == 0`. A negative `aspect` or a negative `half_extent_y` is valid. A negative `aspect` flips index 0. A negative `half_extent_y` flips index 5 and also index 0, because `half_x` is the product.
+
+On success every element is written. `half_x` is `half_extent_y * aspect`. The stored values are the IEEE-754 results of these expressions: index 0 is `1 / half_x`, index 5 is `1 / half_extent_y`, index 10 is `-1`, index 12 is `-center_x / half_x`, index 13 is `-center_y / half_extent_y`, index 15 is `1`, and every other index is `+0`. Index 10 is the OpenGL clip `m22` for near `-1` and far `1`. Translation is at indices 12 and 13.
+
+For center `(0, 0)`, `half_extent_y == 1`, `aspect == 1`, and any non-zero viewport extent, the bits are `+1` at 0, 5, and 15, `-1` at 10, `-0` at 12 and 13, and `+0` elsewhere. A second call with the same `Camera` writes the same 16 bits. The function does not allocate. `CameraMatrices` is trivially copyable and trivially destructible. Value-initialization zeroes `clip`.
+
 ## Scene storage
 
 `include/rf/core/render_scene.hpp`
@@ -132,6 +175,7 @@ A default sprite is zeroed, including an empty material and tie-break `{0, 0}`. 
 ```cpp
 struct RenderScene
 {
+    Camera camera{};
     SpriteInstance* sprites = nullptr;
     std::uint32_t sprite_count = 0;
     std::uint32_t sprite_capacity = 0;
@@ -149,7 +193,7 @@ EStatus fill_materials(
 EStatus fill_sprites(RenderScene& scene, const SpriteInstance* source, std::uint32_t count);
 ```
 
-The caller owns the arrays. A default scene is empty. `RenderScene` is trivially copyable and trivially destructible. Neither function allocates. On failure, the count, the destination prefix, and `handles` are unchanged. The source range and the destination prefix must not overlap.
+The caller owns the arrays. A default scene is a zero camera, null arrays, and zero counts. `camera` is value-initialized. `RenderScene` is trivially copyable and trivially destructible. Neither function allocates, and neither reads or writes `camera`. On failure, the count, the destination prefix, and `handles` are unchanged. The source range and the destination prefix must not overlap.
 
 `fill_materials` checks in order: a null `source` when `count > 0` is `InvalidArgument`; any `normal.generation == 0` is `InvalidArgument`; `count > material_capacity` is `OutOfCapacity`; a null `materials` or a null `handles` when `count > 0` is `InvalidArgument`. On success it copies each desc into `materials[i]`, writes `MaterialHandle{i, 1}`, and sets `material_count = count`. An empty albedo is allowed. Count `0` sets `material_count` to `0` and does not read `source` or `handles`.
 

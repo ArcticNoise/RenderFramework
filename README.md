@@ -30,15 +30,13 @@ Public headers are under `include/rf/`. `include/rf/rf.hpp` includes them.
 
 ## ECSFramework
 
-`.gitmodules` records `third_party/ECSFramework` as `https://github.com/ArcticNoise/ECSFramework.git`. This tree has no gitlink yet, so `git submodule update --init` cannot check the directory out. Configure still succeeds, and `Rendering.ECS` links only `Rendering.Core` until the pin exists.
-
-After a pin is committed:
+`.gitmodules` records `third_party/ECSFramework` as `https://github.com/ArcticNoise/ECSFramework.git`. The gitlink is `a739570b36535030a8b6eadec13f26767a5c1464`. Checkout:
 
 ```sh
 git submodule update --init third_party/ECSFramework
 ```
 
-When `third_party/ECSFramework/CMakeLists.txt` is present, CMake links the target named by `RF_ECS_TARGET`, or the first of `ECSFramework`, `ecs`, and `ecs_framework`.
+CMake calls `add_subdirectory(third_party/ECSFramework)` and links `ECSFramework::ECSFramework` (static by default). If that directory has no `CMakeLists.txt`, configure still succeeds and `Rendering.ECS` links only `Rendering.Core`.
 
 `.grok/skills/ecs-framework/SKILL.md` is a symlink to the skill inside that submodule. On Windows, clone with symlinks enabled (`core.symlinks=true`).
 
@@ -48,7 +46,7 @@ When `third_party/ECSFramework/CMakeLists.txt` is present, CMake links the targe
 ./tools/install_hooks.sh
 ```
 
-The hook runs clang-format in check mode, `tools/check_style.py`, a Debug build in `build/hook`, and `ctest`. clang-format 15 or newer must be on `PATH` (`clang-format` or `clang-format-18`).
+The hook is `tools/githooks/pre-commit`. On staged C++ it runs clang-format and `tools/check_style.py`. It then configures `build` (or `RF_BUILD_DIR`) as Debug if needed, builds the `rf_tests` target, and runs `ctest`. `clang-format` must be on `PATH`. The first configure also sets `core.hooksPath`.
 
 ## Tests
 

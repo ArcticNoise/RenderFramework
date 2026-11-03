@@ -1,65 +1,93 @@
-# RenderFramework agent rules
+# RenderFramework — agent instructions
 
-RenderFramework is a cross-platform 2D render framework. Public headers live under `include/rf/`. Namespaces are `rf`, `rf::core`, `rf::ecs`, `rf::gl`, and `rf::platform`. Static libraries are `Rendering.Core`, `Rendering.ECS`, and `Rendering.Backend.OpenGL`.
+Cross-platform 2D render framework in C++20. Static libraries. Not domain code: the framework only.
 
-`docs/design.md` is the architecture source of truth. `PLAN.md` is the task order. This file is the process. `README.md` is build and use. `.grok/skills/render-framework/SKILL.md` is the public API and must match the headers.
+## Sources of truth
 
-## Rules
+Do not copy the same fact into several files. Update the file that owns it.
 
-1. C++20, framework only, no domain code. Domain components appear only as test fixtures. A sprite, a material, a camera, and a light are framework data. Gameplay components are not.
-2. Single sources of truth: `docs/design.md` (architecture and contracts), `PLAN.md` (task order), `AGENTS.md` (process), `README.md` (build and use), the skill (public API).
-3. No deviation from `docs/design.md`. Change the design first and say so in the pull request.
-4. No third-party libraries in `src/` or `include/`. The C++ standard library is allowed. Win32, WGL, X11, GLX, and OpenGL headers are allowed only inside `Rendering.Backend.OpenGL`, which means only under `src/gl/`. `tools/check_style.py` rejects those includes anywhere else. GoogleTest is allowed only in `tests/`, fetched by CMake `FetchContent` at a pinned URL, and is not installed. ECSFramework stays a git submodule at `third_party/ECSFramework` and is included as `<ecs/...>`.
-5. Public API only under `include/rf/**`. `src/` and any detail headers are not part of the public API.
-6. No exceptions. No required RTTI. Do not throw, and do not use `typeid` or `dynamic_cast`. Virtual functions on the backend seam are allowed. RTTI is not required for them.
-7. No `friend`. Comparison operators are members.
-8. Determinism is a hard contract for Core and for ECS extraction. The same `RenderScene`, and the same ECSFramework `World` contents, produce the same command stream, the same sort keys, the same batches, and the same `command_hash`, for any thread count. The hash does not depend on allocation addresses, `unordered_*` iteration, pointer ordering, or timing. Sorts are `std::stable_sort` over a key that already breaks every tie. Core does not use parallel floating-point reductions. GPU pixel output is not required to be bit-exact. The byte layout and the 1-vs-N test are specified in `docs/design.md` and planned in `PLAN.md`. Also forbidden in Core and in extraction: `rand`, the system clock, `std::chrono`, `typeid` as a type id, and static constructors as the only registration path.
-9. Where `Rendering.ECS` uses ECSFramework, v1 components are trivially copyable and trivially destructible, with a `static_assert` at registration.
-10. Where `Rendering.ECS` uses ECSFramework, component storage is the archetype SoA chunks ECSFramework already provides. This repo does not invent a second store.
-11. Where `Rendering.ECS` uses ECSFramework, phases are Early, Update, and Late. Dependencies use `DependsOn<>`. A cycle returns `EStatus::CycleDetected` and the path. Render systems register in Late.
-12. No external patching. No `#define` before an include to change a header. No public `using` of a detail type.
-13. Not header-only. A DLL is not the only delivery. Static libraries are the default.
-14. No `std::chrono` inside update, extraction, or `build_commands`. The caller passes `dt`. A benchmark may time the call from outside the library.
-15. One public type per header. The file is named after the type. `include/rf/rf.hpp` is the umbrella. Macros live in `include/rf/macros.hpp` and use the `RF_` prefix.
-16. Enum names start with `E`, including private enums.
-17. Types are PascalCase. Functions and methods are snake_case. Variable templates are snake_case and end in `_v`. Everything is in the `rf` namespace tree.
-18. Prefer forward declarations.
-19. Allman braces. Nothing short stays on one line: functions, lambdas, `if`, loops, enums, and `case` labels.
-20. 4 spaces. No tabs. Column limit 100.
-21. `NamespaceIndentation: All`.
-22. `int* p`, `int& r`. `const` is on the left.
-23. A template declaration is on its own line. Constructor initializers break before `:`, one initializer per line.
-24. Arguments and parameters are not bin-packed. They are all on one line, or one per line.
-25. Includes are sorted and grouped, with a blank line between groups: the file's own header, `<rf/...>`, `<ecs/...>`, `<gtest/...>`, then system headers.
-26. Anonymous namespaces are allowed only at file scope of a `.cpp`, never nested, never in a header.
-27. No blank line immediately after `{` or immediately before `}`. That includes namespaces. Never two blank lines in a row.
-28. A blank line before and after `if` / `else`, `for`, `while`, `do`, and `switch`, except at the start or end of a scope. A comment directly above the block is part of the block. `else` stays in the same chain, with no blank line inside the chain.
-29. Comments and docs are English only, and only for a non-obvious why. `README.md` and docs do not mention engines or consumers.
-30. `.grok/skills/render-framework/SKILL.md` always matches the code. Any pull request that changes the API or the behavior updates it. Callers may symlink that file the same way this repo symlinks the ECSFramework skill.
-31. TDD. A failing test, then the minimum code, then refactor. One `PLAN.md` task at a time.
-32. Edge cases are required: 0, 1, many, max, an empty world, full capacity, a stale entity, an empty query, a dependency cycle, and 1 vs N threads.
-33. After every C++ edit, run clang-format and then `tools/check_style.py`.
-34. The pre-commit hook runs clang-format, `tools/check_style.py`, the Debug build, and the tests. No `--no-verify`. No commit with a red test. There is no CI. Install the hook with `tools/install_hooks.sh`.
-35. Commit prefixes are `feat:`, `test:`, `fix:`, `docs:`, and `build:`. Do not mix those in one commit.
-36. MSVC 2022 uses `/W4 /WX /permissive-`. clang and gcc use `-Wall -Wextra -Wpedantic -Werror`. CMake is at least 3.24. Debug and Release both build.
-37. Merge only after a verified build and green tests on current `main`, with no conflicts, reverts, or hacks. Do not force-push `main`.
+| What | Where |
+|------|--------|
+| Architecture, API contracts, determinism, backend, limits | `docs/design.md` |
+| Implementation order, TDD tasks | `PLAN.md` |
+| How an agent works in this repo | this file |
+| How to build, test, and call the libraries | `README.md` |
+| How to use the public headers | skill `render-framework` |
 
-Rules 26, 27, and 28, and the system-header boundary in rule 4, are checked by `tools/check_style.py`.
+Until `PLAN.md` is done, implement only from it. Do not invent a parallel architecture. Divergence from `docs/design.md` is forbidden. If the plan and the design conflict, fix the plan; do not silently change the design. If the contract itself is wrong, edit `docs/design.md` first and say so.
+
+## Hard rules
+
+1. **TDD.** A failing Google Test first, then the minimum code, then refactor. Do not write the module and add tests afterwards.
+2. **Production has no third-party libraries.** STL only in `src/` and `include/`. No Boost, EASTL, EnTT, flecs, spdlog, or fmt. Win32, WGL, X11, GLX, and OpenGL headers are allowed only under `src/gl/` (`Rendering.Backend.OpenGL`). ECSFramework stays a git submodule at `third_party/ECSFramework` and is included as `<ecs/...>`. Do not copy it into `src/` or `include/`.
+3. **Google Test only in `tests/`.** CMake FetchContent, pinned version, not installed with the libraries.
+4. **Public API = `include/rf/**`.** Consumers do not see `src/` or `rf::detail`. Do not put `src/` on the interface.
+5. **Determinism.** See the contract in `docs/design.md`. Forbidden in Core and in extraction: `rand`, wall-clock, `std::chrono`, `std::unordered_*` for iteration / id / schedule order, `typeid` as type identity, pointer addresses as order, static-init registration as the only path, and parallel floating-point reductions. The render oracle is `command_hash`. ECSFramework's `World::state_hash()` is a different oracle. Do not feed command bytes through it.
+6. **No exceptions and no required RTTI** in the libraries. Virtual functions on the backend seam are allowed. Do not use `typeid` or `dynamic_cast`.
+7. **Where `Rendering.ECS` uses ECSFramework, v1 components are trivially copyable and trivially destructible.** Otherwise `static_assert` at registration.
+8. **Archetypes + SoA chunks stay in ECSFramework.** This repo does not invent a second component store.
+9. **Render systems register in `EPhase::Late`.** Phases are fixed: Early → Update → Late. The ECS framework resolves `DependsOn`. A cycle is `EStatus::CycleDetected` and a path `"A -> B -> C -> A"`.
+10. **Do not patch either library from the outside.** No `#define` before an include that changes a header. No public using-declaration of a detail type.
+11. **No `friend class` / `friend` on types.** Boundaries are explicit interfaces. Comparison operators are members, not friends. No exceptions.
+12. **Do not commit if unit tests are red or did not run.** The checks in this file duplicate the pre-commit hook; they do not replace it. The agent runs the tests **before** `git commit`. `git commit --no-verify` and `git commit --no-gpg-sign` to skip the hook are forbidden. Exception: there is no root `CMakeLists.txt` yet (the hook skips the test run). There is no CI. Do not force-push `main`.
+13. **After every C++ edit, run clang-format** (`clang-format -i --style=file <path>`). Style comes only from the root `.clang-format`. The hook checks **staged** content (`--dry-run --Werror`) and rejects the commit on a mismatch. If clang-format is not available, a C++ commit is rejected too.
+14. **Comments and docs are English.** A comment stays only when it explains a non-obvious why or constraint. If the name or the logic already says what the code does, delete the comment. `README.md` and `docs/` do not mention engines or consumers.
+15. **One public type per header.** Every public class, struct, enum, tag, and distinct type alias has its own header. Do not put two or three public types in one file. Private helpers under `src/` may stay grouped.
+16. **Header name matches the type.** `Version` is `version.hpp`. `EStatus` is `EStatus.hpp`. The umbrella is `include/rf/rf.hpp`. Macros stay in `include/rf/macros.hpp`.
+17. **Enumerations start with `E`.** Public and private enums use that prefix.
+18. **Forward-declare.** A header includes another header only when it needs a complete type. When a declaration is enough, forward-declare and include from the `.cpp`.
+19. **Allman braces.** `.clang-format` sets `BreakBeforeBraces: Allman`. Short functions, lambdas, blocks, `if`s, and loops keep the brace on the next line (`AllowShortFunctionsOnASingleLine: None`, `AllowShortLambdasOnASingleLine: None`, `AllowShortBlocksOnASingleLine: Never`, `AllowShortIfStatementsOnASingleLine: Never`, `AllowShortLoopsOnASingleLine: false`). Format C++ only. Do not run clang-format on Markdown.
+20. **Namespace indentation.** Every nesting level inside a namespace is indented one level. `.clang-format` sets `NamespaceIndentation: All`. Leave `IndentWidth` at 4 and `UseTab` at `Never`. A further nested namespace block is indented another level. `namespace rf::core` is one namespace definition, so its body is indented once.
+21. **Anonymous namespaces at file scope.** In a `.cpp` file an anonymous namespace is at file scope. Never nest one inside a named namespace. Qualify names that the move hides. A using-declaration inside the anonymous namespace is acceptable when it is clearly simpler. Internal linkage stays.
+22. **No redundant blank lines.** No blank line immediately after `{` or immediately before `}`. Never two consecutive blank lines. `.clang-format` sets `KeepEmptyLinesAtTheStartOfBlocks: false` and `MaxEmptyLinesToKeep: 1`. clang-format still keeps a blank after a namespace `{` and before a namespace `}`; do not leave those.
+23. **Blank lines around control blocks.** One blank line before and after each `if` / `else` chain, `for`, `while`, `do`, and `switch`. No blank before when the block directly follows `{`. No blank after when it is directly followed by `}`. `else` and `else if` belong to the same block, with no blank between them. Comment-only lines immediately above the block stay with it. clang-format cannot express this. `tools/check_style.py` enforces rules 21–23 (Python stdlib only). The pre-commit hook runs it on staged C++ next to clang-format.
+24. **The skill matches the headers.** `.grok/skills/render-framework/SKILL.md` changes in the same pull request as any public API or behavior change.
 
 ## Determinism contract
 
-This repeats the normative rule so it cannot be read as a style hint.
+This is a hard requirement for Core and for extraction. The byte layout is in `docs/design.md`.
 
-- Identical `World` contents produce an identical `RenderScene` extraction. Identical `RenderScene` input produces an identical command stream, identical sort keys, identical batches, and an identical `command_hash`.
-- That identity holds for thread count 1 and for any larger thread count the caller passes. It holds again in the same process after allocators have returned different addresses.
-- Do not iterate `std::unordered_map` or `std::unordered_set` to produce output. Do not sort by pointer address. Do not read a clock. Do not reduce floats across threads.
-- Every ordered container uses a key that includes the full tie-break (entity index and generation, or the stable light id). The sort itself is `std::stable_sort`.
-- `command_hash` is computed on the calling thread after the stream is complete. The algorithm and the canonical float rules (`-0` becomes `+0`, non-finite values return `EStatus::InvalidArgument`) are in `docs/design.md`.
+- The same `RenderScene`, and the same ECS `World` contents, produce the same command stream, the same sort keys, the same batches, and the same `command_hash`, at thread count 1 and at any larger count the caller passes. Allocation addresses, `unordered_*` iteration, and timing do not change that.
+- Sorts are `std::stable_sort` over a key that already breaks every tie.
+- `command_hash` runs on the calling thread after the stream is complete. It is FNV-1a 64 over canonical bytes. It is not `World::state_hash()`.
+- `World::state_hash()` is the ECS oracle: same API sequence, same registered names, same `WorldConfig` except `thread_count`, same `dt` sequence, bit-identical. Compare 1 thread vs N. Not sleep. Not "approximately equal".
 - Do not compile the libraries with `-ffast-math` or `/fp:fast`.
-- A later task adds `CommandBuild.one_thread_matches_n_threads`. It is mandatory before any parallel build is considered done. The plan also requires a range counter so a build that ignores `thread_count` cannot pass that test by accident.
-- Pixel tests may use a tolerance. They are not the determinism check.
+- GPU pixels are not the determinism check. A golden image may use a tolerance.
 
-## Modules
+## Stack
+
+- C++20. MSVC 2022: `/permissive-`, `/W4 /WX` on our code, plus `/fp:precise`. Exceptions and RTTI are off (`/EHs-c-`, `/GR-`). Other compilers: `-Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti -fno-fast-math` on our code.
+- CMake ≥ 3.24. Multi-config (Visual Studio) and single-config (Ninja, Unix Makefiles) both work.
+- Default artifacts: static libraries `Rendering.Core`, `Rendering.ECS`, `Rendering.Backend.OpenGL`.
+- Tests: Google Test. The hook builds the `rf_tests` target, which depends on `rf_core_tests`, `rf_ecs_tests`, and `rf_gl_tests`.
+- ECSFramework: `add_subdirectory(third_party/ECSFramework)`, link `ECSFramework::ECSFramework`. Static is that project's default (`ECS_BUILD_SHARED` off).
+
+## Layout
+
+```
+include/rf/          public headers (the only public include root)
+src/core/            Rendering.Core
+src/ecs/             Rendering.ECS
+src/gl/              Rendering.Backend.OpenGL, including Win32/X11/GL
+tests/               Google Test
+tools/githooks/      versioned git hooks (core.hooksPath)
+third_party/ECSFramework/   gitlink, not vendored sources
+docs/design.md       spec
+PLAN.md              plan
+```
+
+Names: namespace `rf` (`rf::core`, `rf::ecs`, `rf::gl`, `rf::platform`); types `PascalCase`; functions and methods `snake_case`; variable templates `snake_case` ending in `_v`. Public type headers match the type. Umbrella `rf/rf.hpp`. Macros in `rf/macros.hpp`, and only `RF_*`. Enumerations start with `E`. `const` is on the left. Pointers and references match `.clang-format` (`PointerAlignment: Left`, `ReferenceAlignment: Pointer`). Whitespace, Allman braces, namespace indentation (`NamespaceIndentation: All`), and includes belong to `.clang-format`. Every nesting level inside a namespace is indented one level. Anonymous namespaces, redundant blank lines, and blank lines around control blocks belong to `tools/check_style.py` (rules 21–23).
+
+```cpp
+namespace rf::core
+{
+    struct ModuleInfo
+    {
+    };
+}
+```
+
+`rf::platform` is a namespace inside `Rendering.Backend.OpenGL`, not a fourth CMake target. It moves to its own target only when a second backend needs the same window code.
 
 | CMake target | Namespace | May include |
 | --- | --- | --- |
@@ -67,8 +95,101 @@ This repeats the normative rule so it cannot be read as a style hint.
 | `Rendering.ECS` | `rf::ecs` | Core, `<ecs/...>`, system C++ headers |
 | `Rendering.Backend.OpenGL` | `rf::gl`, `rf::platform` | Core, `src/gl/**`, Win32/WGL or X11/GLX, OpenGL |
 
-`rf::platform` is a namespace inside `Rendering.Backend.OpenGL`, not a fourth CMake target. A second graphics backend is the point at which platform sources move to their own target. Dependency direction is ECS to Core, ECS to ECSFramework, and the OpenGL backend to Core. Core knows nothing about OpenGL or ECS.
+Core does not include OpenGL or `<ecs/...>`. The ECS module does not include OpenGL. The backend does not include `<ecs/...>`.
 
-## Verification before a pull request
+## Commands
 
-Debug and Release, gcc and clang, on Linux. MSVC 2022 on Windows when a Windows machine is available. `ctest` green. clang-format and `tools/check_style.py` clean. The hook has been installed and has run on the commits.
+From the repo root.
+
+Visual Studio 2022:
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Debug
+ctest --test-dir build -C Debug --output-on-failure
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Clang or gcc, single-config (repeat with `Release`):
+
+```bash
+cmake -S . -B build/debug -G "Unix Makefiles" \
+  -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+  -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/debug
+ctest --test-dir build/debug --output-on-failure
+```
+
+Pass `clang` and `clang++` for the clang build. Both configurations are required before a pull request.
+
+Git hooks (required in this clone; the first top-level configure sets this):
+
+```powershell
+git config core.hooksPath tools/githooks
+```
+
+`tools/install_hooks.sh` does the same. `pre-commit`, in order:
+
+1. clang-format `--dry-run --Werror` on staged `*.h` / `*.hpp` / `*.cpp` / … (when any are staged).
+2. `tools/check_style.py` on the same staged C++ (anonymous namespaces, blank lines, control-block spacing).
+3. Build `rf_tests` (Debug) and CTest — only once `CMakeLists.txt` exists. Visual Studio when that generator is available; otherwise Ninja or Unix Makefiles with `CMAKE_BUILD_TYPE=Debug`. The build directory is `RF_BUILD_DIR` or `build`.
+
+Red tests, unformatted C++, style-checker violations, an empty test list, a broken build, or missing clang-format or Python with staged C++: exit ≠ 0, no commit.
+
+Format one file after an edit:
+
+```powershell
+clang-format -i --style=file path\to\file.cpp
+```
+
+If `clang-format` is not on `PATH` on Windows: `& "${env:ProgramFiles}\LLVM\bin\clang-format.exe" -i --style=file path\to\file.cpp`.
+
+Check one file (Windows: `python`):
+
+```powershell
+python tools/check_style.py path\to\file.cpp
+python tools/check_style.py --fix path\to\file.cpp
+```
+
+`--fix` rewrites rules 22 and 23. It does not move an anonymous namespace.
+
+## Workflow
+
+- One task from `PLAN.md` at a time. Do not check the task box until that task's tests are green.
+- After each C++ edit, `clang-format -i --style=file` on that file, then `python3 tools/check_style.py` on it, before moving on.
+- Commit **only** after clang-format is clean, the style checker is clean, and the tests passed. The hook checks this. Do not bypass it.
+- Commit subjects: `feat:` / `test:` / `fix:` / `docs:` / `build:`. Do not mix unrelated tasks in one commit.
+- A new public symbol gets a test immediately, and a line in `docs/design.md` when it is a contract.
+- Required edges: 0, 1, many, max, empty world, full capacity, stale entity, empty query, dependency cycle, 1 thread vs N threads (`command_hash` matches, and `World::state_hash()` matches when the world is what changed).
+- Do not add phases beyond Early / Update / Late. Do not add non-trivial ECS components. Do not add a third-party library "for now".
+- `command_hash` and the 1-vs-N thread comparison are the render parallelism oracle. `state_hash()` is the ECS one. Not sleep, and not "approximately equal".
+
+## System registration
+
+Rendering systems use the ECS explicit API. Tests do too:
+
+```cpp
+world.register_component<SpriteRenderer>();
+world.register_system<ExtractSprites>();
+world.build();
+world.update(dt);
+```
+
+`ExtractSprites` is `EPhase::Late`. `Reads` / `Writes` / `Excludes` declare query access. `DependsOn<>` is a nested using, not a call order. Gameplay writes belong in Update. Late runs after Update.
+
+## Do not
+
+- Do not make the framework header-only.
+- Do not make a DLL the only way to ship.
+- Do not iterate `unordered` containers, and do not use a pointer address as an order.
+- Do not read `std::chrono` inside `update`, extraction, or `build_commands`. `dt` comes from the caller. A benchmark may time the call from outside.
+- Do not leave a public template that requires an include of `src/`.
+- Do not include Win32, X11, or OpenGL outside `src/gl/`.
+- Do not add domain components (health, inventory, …) to this repository — test fixtures only. A sprite, a material, a camera, and a light are framework data.
+- Do not commit with red tests or unformatted C++, and do not bypass `tools/githooks/pre-commit`.
+- Do not merge with conflicts, reverts, or hacks. Do not force-push `main`.
+
+## When to edit this file
+
+Only when the **agent workflow** changes: build commands, bans, directory layout, the TDD ritual. Do not copy API signatures here — they live in `docs/design.md`.

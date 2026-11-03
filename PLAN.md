@@ -8,7 +8,7 @@ The design in `docs/design.md` wins. If a task needs a different shape, change t
 
 CMake static libraries `Rendering.Core`, `Rendering.ECS`, and `Rendering.Backend.OpenGL`. Public skeleton under `include/rf/`. One GoogleTest per library. Style files, the pre-commit hook, the agent rules, this plan, and `docs/design.md`.
 
-Check: Debug and Release, gcc and clang, warning-clean, with `-Wall -Wextra -Wpedantic -Werror`. MSVC flags `/W4 /WX /permissive-` are set for a Windows build. `ctest` is green. `clang-format --dry-run --Werror` and `tools/check_style.py` are clean. `tools/install_hooks.sh` installs a hook that runs format, style, the Debug build, and `ctest`.
+Check: Debug and Release, gcc and clang, warning-clean, with `-Wall -Wextra -Wpedantic -Werror`. MSVC flags `/W4 /WX /permissive-` are set for a Windows build. `ctest` is green. `clang-format --dry-run --Werror` and `tools/check_style.py` are clean. `tools/install_hooks.sh` installs `tools/githooks/pre-commit`, which checks staged C++ and then builds `rf_tests`.
 
 ## 2. Status and handles
 
@@ -54,9 +54,9 @@ Check: epoch 0 and epoch 1 select different slots when `frames_in_flight` is 2. 
 
 ## 9. ECS components and extraction
 
-Add `SpriteRenderer`, `SceneBinding`, `register_extract_system`, and `extract`. Register in Late.
+Add `SpriteRenderer`, singleton `SceneBinding`, `ExtractSprites`, and `extract`. Register with `register_component`, `register_system`, `build`, then `update(dt)`. The system is `EPhase::Late`, with `Reads<SpriteRenderer>` and empty `DependsOn<>`.
 
-Check: an empty world yields an empty scene and the empty-scene hash from task 6. One entity and many entities match a scene built by hand, including `command_hash`. Two `SceneBinding` entities are `InvalidArgument`. Zero bindings and a direct `extract(world, scene)` call still works. A destroyed entity does not appear. An index reused with a new generation contributes the new generation. A `DependsOn<>` cycle returns ECSFramework's `CycleDetected` and the path. Components `static_assert` trivial copy and trivial destruction.
+Check: an empty world yields an empty scene and the empty-scene hash from task 6. One entity and many entities match a scene built by hand, including `command_hash`. A missing singleton leaves the scene empty. `extract(world, scene)` still fills the scene it is given. A destroyed entity does not appear. An index reused with a new generation contributes the new generation. A `DependsOn<>` cycle returns `ecs::EStatus::CycleDetected` and `last_error()` is the path. `state_hash()` matches across thread counts for the same world. `command_hash` is not that value. Components `static_assert` trivial copy and trivial destruction.
 
 ## 10. Platform types and a Linux window
 

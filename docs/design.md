@@ -1,6 +1,6 @@
 # Design
 
-Architecture for review. Types and signatures only. Nothing in this file is implemented yet except the skeleton described in the skill.
+Architecture for review. Types and signatures only. The skill lists the headers that exist. Everything else in this file is still a contract.
 
 The framework draws 2D sprites that carry an albedo texture and a normal map, lit in real time. It is C++20. The graphics API is OpenGL 4.1 core. The backend seam is narrow so a Vulkan backend can be added later without changing Core.
 
@@ -72,7 +72,7 @@ The libraries are compiled without `-ffast-math` and without `/fp:fast`. MSVC bu
 
 ## Error status
 
-`include/rf/core/status.hpp`
+`include/rf/core/EStatus.hpp`
 
 ```cpp
 enum class EStatus : std::uint8_t
@@ -98,17 +98,19 @@ Functions that can fail return `rf::core::EStatus`. They do not throw. On failur
 ```cpp
 struct TextureHandle
 {
-    std::uint32_t index;
-    std::uint32_t generation;
+    std::uint32_t index = 0;
+    std::uint32_t generation = 0;
 
     constexpr bool operator==(const TextureHandle& other) const;
     constexpr bool operator<(const TextureHandle& other) const;
 };
 ```
 
-`operator<` compares `index`, then `generation`. It does not look at addresses.
+`operator<` compares `index`, then `generation`. It does not look at addresses. A default-constructed handle is `{0, 0}`.
 
-Generation `0` is never issued and means the handle is empty. The first live generation is `1`. Destroy bumps the generation. A later use of the old pair returns `EStatus::StaleHandle`. Index `0` is a valid slot.
+Generation `0` is never issued and means the handle is empty. The first live generation is `1`. Destroy bumps the generation. A later use of the old pair returns `EStatus::StaleHandle`. Index `0` is a valid slot. A bump that would wrap the generation to `0` stores `1` instead, so an empty pair stays unequal to every issued pair.
+
+The CPU-side slot table that issues those pairs is a test double, not a public type and not a device. `create` returns `Ok` and writes a live pair. Capacity `0` has no live pair. `create` on a full table returns `OutOfCapacity` and leaves the output unchanged. The live count is `0`, `1`, or many. `destroy` of the live pair returns `Ok`. The next `create` reuses the most recently destroyed index and the bumped generation. `destroy` or `resolve` of a generation-`0` pair, an index outside the table, a mismatched generation, or an already destroyed pair returns `StaleHandle`.
 
 `MaterialHandle` names a Core material, which is CPU data. `TextureHandle`, `BufferHandle`, and `PipelineHandle` name GPU objects owned by the device.
 

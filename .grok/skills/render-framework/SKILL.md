@@ -431,27 +431,29 @@ There is no default member initializer. Value-initialization stores `0`. The rec
 EStatus build_commands(const RenderScene& scene, const BuildDesc& desc, CommandStream& out);
 ```
 
-The header includes `EStatus.hpp` and forward-declares `RenderScene`, `BuildDesc`, and `CommandStream`. The function does not throw. On failure `out` is unchanged. `thread_count == 1` does not spawn a thread. `thread_count == 0` is `InvalidArgument`. `thread_count > 1` is `Unsupported` and does not read the scene. The parameter is the one a later parallel build replaces that `Unsupported` with. `ranges_used` is `0` when `sprite_count == 0` and `1` when `sprite_count > 0`.
+The header includes `EStatus.hpp` and forward-declares `RenderScene`, `BuildDesc`, and `CommandStream`. The function does not throw. On failure `out` is unchanged. `thread_count == 1` does not spawn a thread and writes instances on the caller. `thread_count == 0` is `InvalidArgument` and does not read the scene. `thread_count > 1` splits the sprites across `ranges_used` workers. `ranges_used` is `0` when `sprite_count == 0`, and `min(thread_count, sprite_count)` otherwise. It is not part of `command_hash`.
 
 Checks, in order:
 
 1. `thread_count == 0` is `InvalidArgument`.
-2. `thread_count != 1` is `Unsupported`.
-3. `sprite_count > sprite_capacity` is `InvalidArgument`.
-4. `sprite_count > 0` and `sprites == nullptr` is `InvalidArgument`.
-5. `material_count > material_capacity` is `InvalidArgument`.
-6. `material_count > 0` and `materials == nullptr` is `InvalidArgument`.
-7. For each sprite: a non-finite float (`x`, `y`, `rotation`, `scale_x`, `scale_y`, `width`, `height`, `uv_rect[0..3]`, `color[0..3]`) is `InvalidArgument`; `material.index >= material_count` or `material.generation != 1` is `StaleHandle`; the material blend selects pipeline `0` (`Opaque`), `1` (`Alpha`), or `2` (`Premultiplied`); `sprite_key` then rejects a bad blend or `layer > 255` with `InvalidArgument`; `material.index > 65535` is `OutOfCapacity`. `65535` fits.
-8. A non-finite camera float (`center_x`, `center_y`, `half_extent_y`, `aspect`, `clear_r`, `clear_g`, `clear_b`, `clear_a`) is `InvalidArgument`.
-9. `camera_matrices` failure returns that status. The matrix is a temporary.
-10. A non-finite temporary `clip` element is `InvalidArgument`.
-11. `sprite_count > instance_capacity` is `OutOfCapacity`.
-12. `sprite_count > 0` and `instances == nullptr` is `InvalidArgument`.
-13. Sort storage cannot be allocated is `OutOfMemory`.
+2. `sprite_count > sprite_capacity` is `InvalidArgument`.
+3. `sprite_count > 0` and `sprites == nullptr` is `InvalidArgument`.
+4. `material_count > material_capacity` is `InvalidArgument`.
+5. `material_count > 0` and `materials == nullptr` is `InvalidArgument`.
+6. For each sprite: a non-finite float (`x`, `y`, `rotation`, `scale_x`, `scale_y`, `width`, `height`, `uv_rect[0..3]`, `color[0..3]`) is `InvalidArgument`; `material.index >= material_count` or `material.generation != 1` is `StaleHandle`; the material blend selects pipeline `0` (`Opaque`), `1` (`Alpha`), or `2` (`Premultiplied`); `sprite_key` then rejects a bad blend or `layer > 255` with `InvalidArgument`; `material.index > 65535` is `OutOfCapacity`. `65535` fits.
+7. A non-finite camera float (`center_x`, `center_y`, `half_extent_y`, `aspect`, `clear_r`, `clear_g`, `clear_b`, `clear_a`) is `InvalidArgument`.
+8. `camera_matrices` failure returns that status. The matrix is a temporary.
+9. A non-finite temporary `clip` element is `InvalidArgument`.
+10. `sprite_count > instance_capacity` is `OutOfCapacity`.
+11. `sprite_count > 0` and `instances == nullptr` is `InvalidArgument`.
+12. Sort storage cannot be allocated is `OutOfMemory`.
+13. When `thread_count > 1` and `sprite_count > 0`, instance scratch cannot be allocated is `OutOfMemory`. Workers then fill that scratch and join before the sort.
 14. More than `65536` batches is `OutOfCapacity`. Sequences `0` through `65535` fit.
 15. Batch count greater than `draw_capacity` is `OutOfCapacity`. Zero draws with `draw_capacity == 0` succeeds.
 16. A positive batch count and `draws == nullptr` is `InvalidArgument`.
-17. A non-finite evaluated instance field is `InvalidArgument`.
+17. A non-finite instance field, read in batch order, is `InvalidArgument`. One thread evaluates a temporary. More threads read the worker scratch.
+
+`thread_count > 1` starts `ranges_used` threads. Span `i` is a contiguous input interval: the first `sprite_count % ranges_used` spans are one longer than `sprite_count / ranges_used`, and the rest take the quotient. A worker writes scratch slots for its input indices only. The caller joins in ascending index, stable-sorts, batches, and copies scratch into the stream in batch order. `thread_count == 1` skips the scratch and calls the same instance function on the caller. The same scene at 1 thread and at N threads writes the same command bytes and the same `command_hash`. The hash runs on the calling thread after the joins.
 
 Sprites are ordered with `std::stable_sort` on `SpriteKey::operator<`. Equal keys keep input order. The temporary sort block is `malloc`'d after the checks that do not need it and freed before return. The draw and instance arrays are the caller's. A batch is a maximal run of equal sprite-key `hi` words. One draw per run. `pipeline` is `PipelineHandle{pipeline_index, 1}`. `material` is the first sprite's handle. `first_instance` starts at `0`. The sequence is the draw index. Instances use this matrix, then store `-0` as `+0`:
 

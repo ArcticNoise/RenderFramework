@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <rf/rf.hpp>
 #include <type_traits>
 #include <vector>
@@ -297,6 +298,52 @@ namespace
     rf::core::EStatus build(const rf::core::RenderScene& scene, rf::core::CommandStream& stream)
     {
         return rf::core::build_commands(scene, rf::core::BuildDesc{1}, stream);
+    }
+
+    rf::core::EStatus build_at(const rf::core::RenderScene& scene,
+                               std::uint32_t threads,
+                               rf::core::CommandStream& stream)
+    {
+        return rf::core::build_commands(scene, rf::core::BuildDesc{threads}, stream);
+    }
+
+    void expect_same_commands(const rf::core::CommandStream& lhs,
+                              const rf::core::CommandStream& rhs)
+    {
+        EXPECT_EQ(bits(lhs.clear_r), bits(rhs.clear_r));
+        EXPECT_EQ(bits(lhs.clear_g), bits(rhs.clear_g));
+        EXPECT_EQ(bits(lhs.clear_b), bits(rhs.clear_b));
+        EXPECT_EQ(bits(lhs.clear_a), bits(rhs.clear_a));
+
+        for (std::uint32_t index = 0; index < 16u; ++index)
+        {
+            EXPECT_EQ(bits(lhs.camera.clip[index]), bits(rhs.camera.clip[index])) << index;
+        }
+
+        ASSERT_EQ(lhs.draw_count, rhs.draw_count);
+        ASSERT_EQ(lhs.instance_count, rhs.instance_count);
+        EXPECT_EQ(lhs.stats.sprite_count, rhs.stats.sprite_count);
+        EXPECT_EQ(lhs.stats.batch_count, rhs.stats.batch_count);
+        EXPECT_EQ(lhs.stats.clipped_lights, rhs.stats.clipped_lights);
+
+        for (std::uint32_t index = 0; index < lhs.draw_count; ++index)
+        {
+            EXPECT_EQ(lhs.draws[index].sort_key.value, rhs.draws[index].sort_key.value);
+            EXPECT_EQ(lhs.draws[index].pipeline, rhs.draws[index].pipeline);
+            EXPECT_EQ(lhs.draws[index].material, rhs.draws[index].material);
+            EXPECT_EQ(lhs.draws[index].first_instance, rhs.draws[index].first_instance);
+            EXPECT_EQ(lhs.draws[index].instance_count, rhs.draws[index].instance_count);
+        }
+
+        if (lhs.instance_count > 0u)
+        {
+            EXPECT_EQ(std::memcmp(lhs.instances,
+                                  rhs.instances,
+                                  sizeof(rf::core::GpuSpriteInstance) * lhs.instance_count),
+                      0);
+        }
+
+        EXPECT_EQ(lhs.command_hash(), rhs.command_hash());
     }
 
     void expect_failure(rf::core::EStatus status,
@@ -688,7 +735,7 @@ TEST(CommandBuild, instance_capacity_zero_one_and_many)
     EXPECT_EQ(exact.stream.instance_capacity, 3u);
 }
 
-TEST(CommandBuild, thread_count_zero_is_invalid_and_above_one_is_unsupported)
+TEST(CommandBuild, thread_count_zero_is_invalid_argument)
 {
     SceneBuf scene;
     scene.scene.camera = empty_camera();
@@ -703,11 +750,7 @@ TEST(CommandBuild, thread_count_zero_is_invalid_and_above_one_is_unsupported)
     EXPECT_EQ(rf::core::build_commands(scene.scene, rf::core::BuildDesc{0}, storage.stream),
               rf::core::EStatus::InvalidArgument);
     expect_unchanged(before, storage.stream);
-    EXPECT_EQ(rf::core::build_commands(scene.scene, rf::core::BuildDesc{2}, storage.stream),
-              rf::core::EStatus::Unsupported);
-    expect_unchanged(before, storage.stream);
-    EXPECT_EQ(rf::core::build_commands(scene.scene, rf::core::BuildDesc{8}, storage.stream),
-              rf::core::EStatus::Unsupported);
+    EXPECT_EQ(build_at(scene.scene, 2u, storage.stream), rf::core::EStatus::StaleHandle);
     expect_unchanged(before, storage.stream);
 }
 
@@ -1014,4 +1057,86 @@ TEST(CommandBuild, rejected_scenes_follow_check_order)
     StreamBuf capacity_before_null(1, 2);
     capacity_before_null.stream.draws = nullptr;
     expect_failure(rf::core::EStatus::OutOfCapacity, scene.scene, capacity_before_null);
+}
+
+TEST(CommandBuild, one_thread_matches_n_threads)
+{
+    SceneBuf scene;
+    scene.scene.camera = empty_camera();
+    scene.materials.push_back(material(rf::core::EBlendMode::Opaque));
+    scene.materials.push_back(material(rf::core::EBlendMode::Alpha));
+    scene.materials.push_back(material(rf::core::EBlendMode::Premultiplied));
+
+    for (std::uint32_t index = 0; index < 17u; ++index)
+    {
+        rf::core::SpriteInstance sprite =
+            sprite_at(index % 3u,
+                      100u - index,
+                      index == 0u ? -0.0f : static_cast<float>(index) * 0.5f);
+        sprite.rotation = static_cast<float>(index) * 0.17f;
+        sprite.layer = index % 3u;
+        sprite.entity_generation = index;
+        scene.sprites.push_back(sprite);
+    }
+
+    scene.bind();
+    ASSERT_GT(scene.sprites.size(), 8u);
+    StreamBuf one(17u, 17u);
+    StreamBuf eight(17u, 17u);
+    ASSERT_EQ(build_at(scene.scene, 1u, one.stream), rf::core::EStatus::Ok);
+    ASSERT_EQ(build_at(scene.scene, 8u, eight.stream), rf::core::EStatus::Ok);
+    expect_same_commands(one.stream, eight.stream);
+    EXPECT_EQ(one.stream.stats.ranges_used, 1u);
+    EXPECT_EQ(eight.stream.stats.ranges_used, 8u);
+    EXPECT_EQ(one.stream.draw_capacity, 17u);
+    EXPECT_EQ(eight.stream.instance_capacity, 17u);
+    EXPECT_GT(one.stream.draw_count, 1u);
+    const std::uint64_t first_hash = one.stream.command_hash();
+    one.stream.stats.ranges_used = 99u;
+    EXPECT_EQ(one.stream.command_hash(), first_hash);
+    one.stream.stats.ranges_used = 1u;
+
+    std::vector<std::unique_ptr<unsigned char[]>> holes;
+    holes.reserve(64u);
+
+    for (int hole = 0; hole < 64; ++hole)
+    {
+        holes.push_back(std::make_unique<unsigned char[]>(static_cast<std::size_t>(128 + hole)));
+    }
+
+    holes.clear();
+    StreamBuf one_again(17u, 17u);
+    StreamBuf eight_again(17u, 17u);
+    ASSERT_EQ(build_at(scene.scene, 1u, one_again.stream), rf::core::EStatus::Ok);
+    ASSERT_EQ(build_at(scene.scene, 8u, eight_again.stream), rf::core::EStatus::Ok);
+    expect_same_commands(one_again.stream, eight_again.stream);
+    EXPECT_EQ(one_again.stream.command_hash(), first_hash);
+    EXPECT_EQ(one_again.stream.stats.ranges_used, 1u);
+    EXPECT_EQ(eight_again.stream.stats.ranges_used, 8u);
+
+    const std::uint32_t thread_counts[] = {1u, 2u, 3u, 7u, 8u, 9u, 17u, 18u, 64u};
+
+    for (const std::uint32_t threads : thread_counts)
+    {
+        for (int repeat = 0; repeat < 3; ++repeat)
+        {
+            StreamBuf built(17u, 17u);
+            ASSERT_EQ(build_at(scene.scene, threads, built.stream), rf::core::EStatus::Ok);
+            expect_same_commands(one.stream, built.stream);
+            const std::uint32_t expected_ranges = threads < 17u ? threads : 17u;
+            EXPECT_EQ(built.stream.stats.ranges_used, expected_ranges);
+        }
+    }
+
+    SceneBuf empty;
+    empty.scene.camera = empty_camera();
+    empty.bind();
+    StreamBuf empty_one(0u, 0u);
+    StreamBuf empty_eight(0u, 0u);
+    ASSERT_EQ(build_at(empty.scene, 1u, empty_one.stream), rf::core::EStatus::Ok);
+    ASSERT_EQ(build_at(empty.scene, 8u, empty_eight.stream), rf::core::EStatus::Ok);
+    expect_same_commands(empty_one.stream, empty_eight.stream);
+    EXPECT_EQ(empty_one.stream.stats.ranges_used, 0u);
+    EXPECT_EQ(empty_eight.stream.stats.ranges_used, 0u);
+    EXPECT_EQ(empty_one.stream.command_hash(), empty_scene_hash());
 }

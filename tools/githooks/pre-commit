@@ -1,0 +1,257 @@
+
+#!/bin/sh
+# Reject the commit if staged C++ is not clang-format clean, fails tools/check_style.py,
+# or if unit tests fail.
+# Agents and humans: do not bypass with git commit --no-verify.
+
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+to_unix() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -u "$1"
+  else
+    printf '%s\n' "$1" | sed -e 's|\\|/|g' -e 's|^[Cc]:|/c|'
+  fi
+}
+
+vs_install() {
+  vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+  if [ ! -x "$vswhere" ]; then
+    return 1
+  fi
+  install=$("$vswhere" -latest -products '*' -property installationPath 2>/dev/null || true)
+  if [ -z "$install" ]; then
+    return 1
+  fi
+  to_unix "$install"
+}
+
+# C and C++ only. Markdown, CMake, and other text must not be passed to clang-format.
+is_cpp() {
+  case "$1" in
+    *.h|*.hh|*.hpp|*.hxx|*.inl|*.inc|*.ipp|*.cpp|*.cc|*.cxx|*.c++) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# The Microsoft Store python3 stub is on PATH but is not a Python runtime.
+python_runs() {
+  "$@" -c 'import sys' >/dev/null 2>&1
+}
+
+find_python() {
+  if command -v python3 >/dev/null 2>&1; then
+    candidate=$(command -v python3)
+    if python_runs "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  fi
+  if command -v python >/dev/null 2>&1; then
+    candidate=$(command -v python)
+    if python_runs "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  fi
+  # Windows py launcher. Resolve to sys.executable so the caller can exec one path.
+  if command -v py >/dev/null 2>&1 && python_runs py -3; then
+    resolved=$(py -3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)
+    if [ -n "${resolved:-}" ]; then
+      resolved=$(to_unix "$resolved")
+      if python_runs "$resolved"; then
+        printf '%s\n' "$resolved"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+find_clang_format() {
+  if command -v clang-format >/dev/null 2>&1; then
+    command -v clang-format
+    return 0
+  fi
+
+  for candidate in \
+    "/c/Program Files/LLVM/bin/clang-format.exe" \
+    "/c/Program Files (x86)/LLVM/bin/clang-format.exe"
+  do
+    if [ -x "$candidate" ] || [ -f "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  install=$(vs_install || true)
+  if [ -n "${install:-}" ]; then
+    candidate="$install/VC/Tools/Llvm/x64/bin/clang-format.exe"
+    if [ -x "$candidate" ] || [ -f "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+find_cmake_bin_dir() {
+  if command -v cmake >/dev/null 2>&1; then
+    dirname "$(command -v cmake)"
+    return 0
+  fi
+
+  install=$(vs_install || true)
+  if [ -n "${install:-}" ]; then
+    candidate="$install/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin"
+    if [ -x "$candidate/cmake.exe" ] || [ -x "$candidate/cmake" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  fi
+
+  echo "pre-commit: cmake was not found on PATH or via vswhere. Commit rejected: tests cannot run." >&2
+  exit 1
+}
+
+# --- clang-format on staged C++ (always, even before CMake exists) ---
+
+staged=$(mktemp)
+trap 'rm -f "$staged"' EXIT
+git diff --cached --name-only --diff-filter=ACMR > "$staged"
+
+cpp_count=0
+while IFS= read -r file; do
+  [ -z "$file" ] && continue
+  if is_cpp "$file"; then
+    cpp_count=$((cpp_count + 1))
+  fi
+done < "$staged"
+
+if [ "$cpp_count" -gt 0 ]; then
+  if [ ! -f .clang-format ]; then
+    echo "pre-commit: .clang-format is missing from the repository root. Commit rejected." >&2
+    exit 1
+  fi
+
+  if ! CLANG_FORMAT=$(find_clang_format); then
+    echo "pre-commit: clang-format was not found (PATH, LLVM, VS Llvm/x64). Commit rejected." >&2
+    exit 1
+  fi
+
+  echo "pre-commit: clang-format ($CLANG_FORMAT), files: $cpp_count"
+  format_bad=0
+  while IFS= read -r file; do
+    [ -z "$file" ] && continue
+    if ! is_cpp "$file"; then
+      continue
+    fi
+    if ! git show ":$file" | "$CLANG_FORMAT" --style=file --dry-run --Werror --assume-filename="$file"; then
+      echo "pre-commit: not formatted: $file" >&2
+      echo "pre-commit: run: clang-format -i --style=file $file" >&2
+      format_bad=1
+    fi
+  done < "$staged"
+
+  if ! PYTHON=$(find_python); then
+    echo "pre-commit: python3 was not found. Commit rejected." >&2
+    exit 1
+  fi
+  if [ ! -f tools/check_style.py ]; then
+    echo "pre-commit: tools/check_style.py is missing. Commit rejected." >&2
+    exit 1
+  fi
+
+  echo "pre-commit: check_style.py ($PYTHON), files: $cpp_count"
+  style_bad=0
+  while IFS= read -r file; do
+    [ -z "$file" ] && continue
+    if ! is_cpp "$file"; then
+      continue
+    fi
+    if ! git show ":$file" | "$PYTHON" tools/check_style.py --stdin --filename="$file"; then
+      style_bad=1
+    fi
+  done < "$staged"
+
+  if [ "$format_bad" -ne 0 ] || [ "$style_bad" -ne 0 ]; then
+    echo "pre-commit: style checks failed — commit rejected." >&2
+    exit 1
+  fi
+  echo "pre-commit: clang-format and check_style.py clean."
+else
+  echo "pre-commit: no staged C++ — clang-format and check_style.py skipped."
+fi
+
+# --- unit tests (only once the library build exists) ---
+
+if [ ! -f CMakeLists.txt ]; then
+  echo "pre-commit: CMakeLists.txt is not present yet — test run skipped."
+  exit 0
+fi
+
+bin_dir=$(find_cmake_bin_dir)
+if [ -x "$bin_dir/cmake.exe" ]; then
+  CMAKE="$bin_dir/cmake.exe"
+  CTEST="$bin_dir/ctest.exe"
+else
+  CMAKE="$bin_dir/cmake"
+  CTEST="$bin_dir/ctest"
+fi
+
+if [ ! -x "$CTEST" ] && [ ! -f "$CTEST" ]; then
+  echo "pre-commit: ctest was not found next to cmake. Commit rejected." >&2
+  exit 1
+fi
+
+build_dir=${RF_BUILD_DIR:-build}
+
+if [ ! -f "$build_dir/CMakeCache.txt" ]; then
+  echo "pre-commit: configuring $build_dir"
+  if "$CMAKE" --help | grep -q "Visual Studio 17 2022"; then
+    "$CMAKE" -S . -B "$build_dir" -G "Visual Studio 17 2022" -A x64 -DRF_BUILD_TESTS=ON
+  elif command -v ninja >/dev/null 2>&1; then
+    "$CMAKE" -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DRF_BUILD_TESTS=ON
+  else
+    "$CMAKE" -S . -B "$build_dir" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Debug -DRF_BUILD_TESTS=ON
+  fi
+fi
+
+# Multi-config generators (Visual Studio) need --config / -C. Single-config
+# Ninja and Makefiles bake CMAKE_BUILD_TYPE into the cache.
+config_args=
+ctest_config_args=
+if grep -q '^CMAKE_CONFIGURATION_TYPES:' "$build_dir/CMakeCache.txt"; then
+  config_args="--config Debug"
+  ctest_config_args="-C Debug"
+fi
+
+echo "pre-commit: building rf_tests (Debug)"
+# shellcheck disable=SC2086
+if ! "$CMAKE" --build "$build_dir" $config_args --target rf_tests; then
+  echo "pre-commit: test build failed — commit rejected." >&2
+  exit 1
+fi
+
+# shellcheck disable=SC2086
+test_count=$("$CTEST" --test-dir "$build_dir" $ctest_config_args -N 2>/dev/null | sed -n 's/.*Total Tests: *\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+if [ -z "${test_count:-}" ] || [ "$test_count" -eq 0 ]; then
+  echo "pre-commit: CTest sees no tests — commit rejected." >&2
+  exit 1
+fi
+
+echo "pre-commit: running $test_count test(s)"
+# shellcheck disable=SC2086
+if ! "$CTEST" --test-dir "$build_dir" $ctest_config_args --output-on-failure; then
+  echo "pre-commit: unit tests failed — commit rejected." >&2
+  exit 1
+fi
+
+echo "pre-commit: tests passed."
+exit 0
+
+

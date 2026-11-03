@@ -1,0 +1,1 @@
+../../../third_party/ECSFramework/.grok/skills/ecs-framework/SKILL.md

@@ -25,7 +25,8 @@ add_executable(
     gl/gl_loader_test.cpp
     gl/gl_device_test.cpp
     gl/clear_golden_test.cpp
-    gl/sprite_golden_test.cpp)
+    gl/sprite_golden_test.cpp
+    gl/instanced_submit_test.cpp)
 target_link_libraries(rf_gl_tests PRIVATE Rendering.Backend.OpenGL GTest::gtest_main rf_warnings)
 target_include_directories(rf_gl_tests PRIVATE "${CMAKE_SOURCE_DIR}/src/gl")
 target_compile_definitions(rf_gl_tests PRIVATE "RF_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")

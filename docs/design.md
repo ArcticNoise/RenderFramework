@@ -757,7 +757,9 @@ Builtin pipelines are the three blend modes. Shader source lives in the backend.
 
 ## Platform
 
-`include/rf/platform/window_desc.hpp`, `event.hpp`, `gl_context_desc.hpp`.
+One public type per header, under `include/rf/platform/`. Those headers do not include Win32, X11, or OpenGL headers. Win32 and X11 are the two window implementations. Cocoa is not implemented. The namespace is `rf::platform`.
+
+`include/rf/platform/EEventType.hpp`
 
 ```cpp
 enum class EEventType : std::uint8_t
@@ -771,21 +773,40 @@ enum class EEventType : std::uint8_t
     MouseUp,
     Text,
 };
+```
 
+`Close` is 1. Zero is not a named enumerator.
+
+`include/rf/platform/EMouseButton.hpp`
+
+```cpp
 enum class EMouseButton : std::uint8_t
 {
     Left = 1,
     Right,
     Middle,
 };
+```
 
+`Left` is 1, `Right` is 2, `Middle` is 3. Zero is not a named button.
+
+`include/rf/platform/EKey.hpp`
+
+```cpp
 enum class EKey : std::uint16_t
 {
     Unknown = 0,
     A = 1,
-    // The full set is the letters, digits, arrows, escape, and the mouse-modifier keys.
+    // B through Z, then Digit0 through Digit9,
+    // then Left, Right, Up, Down, Escape, Shift, Control, Alt.
 };
+```
 
+The set is the letters `A` through `Z`, the digits `Digit0` through `Digit9`, the arrows `Left`, `Right`, `Up`, `Down`, `Escape`, and the mouse-modifier keys `Shift`, `Control`, and `Alt`. `Unknown` is 0. `A` is 1. The rest follow in that order: `Z` is 26, `Digit0` is 27, `Digit9` is 36, `Left` is 37, `Right` is 38, `Up` is 39, `Down` is 40, `Escape` is 41, `Shift` is 42, `Control` is 43, `Alt` is 44. A left or right modifier is that same enumerator.
+
+`include/rf/platform/event.hpp`
+
+```cpp
 struct Event
 {
     EEventType type;
@@ -797,7 +818,13 @@ struct Event
     std::uint32_t width;
     std::uint32_t height;
 };
+```
 
+The header includes the three enumerator headers. There are no default member initializers. Value-initialization zeroes every field. The record is trivially copyable and trivially destructible. `mouse_x` and `mouse_y` are client pixels from the top left. `width` and `height` are the client size in pixels. `text_codepoint` is a Unicode scalar. Fields an event does not use are zero.
+
+`include/rf/platform/window_desc.hpp`
+
+```cpp
 struct WindowDesc
 {
     const char* title;
@@ -805,7 +832,13 @@ struct WindowDesc
     std::uint32_t height;
     bool visible;
 };
+```
 
+No default member initializers. Value-initialization is a null title, a zero size, and `visible == false`. The record is trivially copyable and trivially destructible. `title` points at UTF-8. `visible == false` is a hidden window.
+
+`include/rf/platform/gl_context_desc.hpp`
+
+```cpp
 struct GlContextDesc
 {
     int major;
@@ -818,7 +851,11 @@ struct GlContextDesc
 };
 ```
 
-`major` and `minor` are 4 and 1. `core_profile` is true. A context that reports a higher 4.x core version is accepted. The loader exposes only 4.1 entry points, so the extra version cannot be used by accident.
+No default member initializers. Value-initialization zeroes every field. The record is trivially copyable and trivially destructible.
+
+`major` and `minor` for a context request are 4 and 1. `core_profile` is true. A context that reports a higher 4.x core version is accepted. The loader exposes only 4.1 entry points, so the extra version cannot be used by accident.
+
+`include/rf/platform/window.hpp`
 
 ```cpp
 class Window
@@ -826,6 +863,10 @@ class Window
 public:
     Window();
     ~Window();
+
+    Window(const Window&) = delete;
+    Window& operator=(const Window&) = delete;
+
     Window(Window&& other);
     Window& operator=(Window&& other);
 
@@ -833,27 +874,78 @@ public:
     EStatus destroy();
     EStatus poll(Event* out, std::uint32_t capacity, std::uint32_t& count);
     EStatus swap();
-};
 
+private:
+    struct Native;
+    Native* native_;
+};
+```
+
+The header includes `EStatus.hpp` and forward-declares `WindowDesc` and `Event`. `Native` is a private incomplete type. The `.cpp` for the platform being built defines it. Private methods on `Window` open, close, pump, and drain that native window. They are not a second public type. Copy is deleted. Move transfers the native window. A moved-from window is empty, the same as a default window. The destructor closes an open window and does not throw.
+
+`create` checks, in order. The first failure returns and leaves the window unchanged.
+
+1. `title == nullptr` is `InvalidArgument`.
+2. `title` is not UTF-8 is `InvalidArgument`. An empty string is UTF-8.
+3. `width == 0`, `height == 0`, `width > 65535`, or `height > 65535` is `InvalidArgument`.
+4. The window is already open is `InvalidArgument`.
+5. The display cannot be opened, or the native window cannot be created, is `BackendFailure`. Nothing is left open. An allocation failure is `OutOfMemory`.
+
+On success the client size is the requested width and height. `visible == false` leaves the window unmapped on X11 and without `WS_VISIBLE` on Win32. `visible == true` shows it. `create` queues one `Resize` for that client size. A later platform size event that repeats the same size is not queued. A different size is appended. `destroy` then `create` opens again.
+
+`destroy` of a window that is not open is `Ok`. `destroy` of an open window closes it and returns `Ok`. A second `destroy` is `Ok`.
+
+`poll` checks, in order.
+
+1. The window is not open is `InvalidArgument`. `count` is unchanged and `out` is not written.
+2. `capacity > 0` and `out == nullptr` is `InvalidArgument`. `count` is unchanged.
+3. Otherwise the platform queue is pumped into an internal queue. `poll` writes `min(capacity, queued)` events, sets `count` to that number, and removes those events. Events past `capacity` stay queued. `capacity == 0` writes nothing, sets `count` to 0, and leaves the queued events in place, including events just pumped. The return is `Ok`.
+
+Growing that queue fails as `OutOfMemory`. `count` is unchanged, and events already queued stay queued. There is no callback and no listener registry. Order is the queue order. It is not part of `command_hash`.
+
+`KeyDown` and `KeyUp` carry `EKey`. A key outside the set is `Unknown`. A key press that produces a Unicode scalar also appends `Text`, with `text_codepoint` set and the other fields zero. `MouseDown` and `MouseUp` use `Left`, `Middle`, and `Right`. Button 1 is `Left`, button 2 is `Middle`, button 3 is `Right`. The wheel is not an event. `Close` is queued when the user asks the window to close. The window stays open until `destroy`.
+
+`swap` on a window that is not open is `InvalidArgument`. `swap` on an open window is `Unsupported`. There is no GL drawable to present.
+
+`include/rf/platform/gl_context.hpp`
+
+```cpp
 class GlContext
 {
 public:
     GlContext();
     ~GlContext();
+
+    GlContext(const GlContext&) = delete;
+    GlContext& operator=(const GlContext&) = delete;
+
     GlContext(GlContext&& other);
     GlContext& operator=(GlContext&& other);
 
     EStatus create(Window* window, const GlContextDesc& desc);
     EStatus make_current();
     EStatus destroy();
+
+private:
+    struct Native;
+    Native* native_;
 };
 ```
 
-`Window::native` is a private incomplete type defined in the `.cpp`. The public header does not include `windows.h` or `X11/Xlib.h`. Win32/WGL and X11/GLX are the two implementations now. Cocoa is not implemented.
+The header includes `EStatus.hpp` and forward-declares `Window` and `GlContextDesc`. Copy is deleted. Move transfers the context. A moved-from context is empty. The destructor calls `destroy` and does not throw.
 
-`create` with `offscreen == true` ignores the window pointer. On Linux it creates a GLX pbuffer. On Windows it will create a hidden window, which is the reliable WGL path. v1 does not accept a foreign `HWND` or X window.
+Opening the 4.1 context is a later step. These checks run now, and they do not open a display.
 
-Input is the event list. There is no callback and no listener registry. `poll` writes up to `capacity` events and sets `count`. Extra events stay queued. Order is the platform queue order, which is not part of `command_hash`.
+1. This context is already open is `InvalidArgument`.
+2. `major != 4` or `minor < 1` is `Unsupported`. A request of 4.1, or of 4 with a higher minor, passes.
+3. `core_profile == false` is `Unsupported`. `debug` is not a check.
+4. `offscreen == false` and `window == nullptr` is `InvalidArgument`. The pointer is not dereferenced.
+5. `offscreen == true` and (`offscreen_width == 0`, `offscreen_height == 0`, or either extent `> 65535`) is `InvalidArgument`. The window pointer is not read.
+6. Otherwise `create` returns `Unsupported` and leaves the context closed.
+
+`make_current` on a context that is not open is `Unsupported`. `destroy` on a context that is not open is `Ok`. A second `destroy` is `Ok`.
+
+When context creation is present, `offscreen == true` ignores the window pointer. Linux creates a GLX pbuffer. Windows creates a hidden window, which is the reliable WGL path. v1 does not accept a foreign `HWND` or X window.
 
 ## Threading
 
@@ -1066,7 +1158,7 @@ Core tests build a `RenderScene` in memory and compare the command stream and `c
 
 ECS tests build an ECSFramework `World`, run Late, and compare `command_hash` to a scene filled by hand from the same sprites. Required cases include an empty world, an empty query, one entity, many entities, a stale entity id reused with a new generation, and a `DependsOn<>` cycle (`ecs::EStatus::CycleDetected`, with `last_error()` the path). The 1-vs-N test is repeated on extraction when extraction itself is parallel. v1 extraction sorts on the caller, so the mandatory thread test is the Core build test. A world-level test still compares `state_hash()` at `thread_count` 1 and N.
 
-Backend tests create an offscreen GL 4.1 core context and read pixels with `glReadPixels`.
+Backend tests create an offscreen GL 4.1 core context and read pixels with `glReadPixels`. Window tests are earlier: they open a hidden window, `poll`, and `destroy`. They run when a display is available. On Linux that is `DISPLAY` or Xvfb. When `DISPLAY` is unset they skip, and a create with no display returns `BackendFailure` rather than aborting. They do not create a GL context.
 
 Linux, verified on the development VM (Mesa 25.2.8, llvmpipe LLVM 20.1.2):
 

@@ -16,7 +16,7 @@ add_executable(
     ecs/extract_test.cpp)
 target_link_libraries(rf_ecs_tests PRIVATE Rendering.ECS GTest::gtest_main rf_warnings)
 
-add_executable(rf_gl_tests gl/module_info_test.cpp)
+add_executable(rf_gl_tests gl/module_info_test.cpp gl/window_test.cpp)
 target_link_libraries(rf_gl_tests PRIVATE Rendering.Backend.OpenGL GTest::gtest_main rf_warnings)
 
 add_test(NAME rf_core_tests COMMAND rf_core_tests)

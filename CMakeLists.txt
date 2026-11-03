@@ -50,7 +50,20 @@ add_library(Rendering.ECS STATIC
     src/ecs/extract.cpp
     src/ecs/extract_sprites.cpp
     src/ecs/module_info.cpp)
-add_library(Rendering.Backend.OpenGL STATIC src/gl/module_info.cpp)
+set(RF_GL_PLATFORM_SOURCES
+    src/gl/platform/event_queue.cpp
+    src/gl/platform/gl_context.cpp
+    src/gl/platform/utf8.cpp
+    src/gl/platform/window.cpp)
+if(WIN32)
+    list(APPEND RF_GL_PLATFORM_SOURCES src/gl/platform/window_win32.cpp)
+elseif(UNIX)
+    list(APPEND RF_GL_PLATFORM_SOURCES src/gl/platform/window_x11.cpp)
+else()
+    message(FATAL_ERROR "Rendering.Backend.OpenGL has no window for this platform")
+endif()
+
+add_library(Rendering.Backend.OpenGL STATIC src/gl/module_info.cpp ${RF_GL_PLATFORM_SOURCES})
 
 foreach(target Rendering.Core Rendering.ECS Rendering.Backend.OpenGL)
     target_include_directories(${target} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -61,6 +74,12 @@ endforeach()
 target_link_libraries(Rendering.Core PUBLIC Threads::Threads)
 target_link_libraries(Rendering.ECS PUBLIC Rendering.Core)
 target_link_libraries(Rendering.Backend.OpenGL PUBLIC Rendering.Core)
+if(WIN32)
+    target_link_libraries(Rendering.Backend.OpenGL PRIVATE user32)
+elseif(UNIX)
+    find_package(X11 REQUIRED)
+    target_link_libraries(Rendering.Backend.OpenGL PUBLIC X11::X11)
+endif()
 
 # Pin a739570b36535030a8b6eadec13f26767a5c1464. The alias is created by that
 # project's CMakeLists. A missing checkout fails configure.

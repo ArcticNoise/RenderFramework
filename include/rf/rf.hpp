@@ -28,4 +28,12 @@
 #include <rf/ecs/module_info.hpp>
 #include <rf/gl/module_info.hpp>
 #include <rf/macros.hpp>
+#include <rf/platform/EEventType.hpp>
+#include <rf/platform/EKey.hpp>
+#include <rf/platform/EMouseButton.hpp>
+#include <rf/platform/event.hpp>
+#include <rf/platform/gl_context.hpp>
+#include <rf/platform/gl_context_desc.hpp>
+#include <rf/platform/window.hpp>
+#include <rf/platform/window_desc.hpp>
 #include <rf/version.hpp>

@@ -7,7 +7,7 @@ description: Public API of the rf render framework. Read this before including h
 
 C++20 static libraries. Namespace root `rf`. Public headers are only under `include/rf/`. The umbrella is `include/rf/rf.hpp`.
 
-This document matches the `rf` headers. Lights and the backend are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, and ECS extraction below are. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
+This document matches the `rf` headers. Lights and the GL device are specified in `docs/design.md` and are not in the `rf` headers yet. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, ECS extraction, and the platform window below are. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
 
 ## Libraries
 
@@ -604,6 +604,217 @@ rf::core::EStatus extract(::ecs::World& world, rf::core::RenderScene& scene);
 The header forward-declares `ecs::World` and `RenderScene`. It does not include `<ecs/...>`. `extract` queries every live `SpriteRenderer` with `world.query<const SpriteRenderer>()`. Inside `ExtractSprites::update` that query is the system's declared read. It copies each component field onto the same `SpriteInstance` field and copies `entity.index` then `entity.generation` into the tie-break. The copy keeps float bits, including `-0` and non-finite values. It does not validate materials or finiteness. It writes `scene.sprites` from index 0 and orders that prefix with `std::stable_sort` by `(entity_index, entity_generation)` on the calling thread. It does not read or write `camera` or the material arrays, and it does not allocate the sprite array. `std::stable_sort` may allocate a temporary and frees it before return.
 
 Checks, in order: a live count greater than `sprite_capacity` is `OutOfCapacity` (capacity `0` rejects a count of `1` before a null `sprites` pointer is considered); a live count greater than 0 and `sprites == nullptr` is `InvalidArgument`. On failure the scene is unchanged. An empty query returns `Ok`, sets `sprite_count` to 0, and does not write sprite elements. Success sets `sprite_count` to the live count. Elements at indexes greater than or equal to that count are left unchanged. A caller may call `extract` without `update`. The scene argument is the one that is filled. `command_hash` is not `World::state_hash()`.
+
+## Platform
+
+Namespace `rf::platform`. It is compiled into `Rendering.Backend.OpenGL`, not a fourth CMake target. One public type per header. The headers do not include Win32, X11, or OpenGL. `include/rf/rf.hpp` includes them. X11 is the Linux window. Win32 is the Windows window. Cocoa is not implemented. On Linux the static library links X11.
+
+### Event type
+
+`include/rf/platform/EEventType.hpp`
+
+```cpp
+enum class EEventType : std::uint8_t
+{
+    Close = 1,
+    Resize,
+    KeyDown,
+    KeyUp,
+    MouseMove,
+    MouseDown,
+    MouseUp,
+    Text,
+};
+```
+
+`Close` is 1. Zero is not a named enumerator.
+
+### Mouse button
+
+`include/rf/platform/EMouseButton.hpp`
+
+```cpp
+enum class EMouseButton : std::uint8_t
+{
+    Left = 1,
+    Right,
+    Middle,
+};
+```
+
+`Left` is 1, `Right` is 2, `Middle` is 3. Zero is not a named button.
+
+### Key
+
+`include/rf/platform/EKey.hpp`
+
+```cpp
+enum class EKey : std::uint16_t
+{
+    Unknown = 0,
+    A = 1,
+    // B through Z, Digit0 through Digit9,
+    // Left, Right, Up, Down, Escape, Shift, Control, Alt.
+};
+```
+
+`Unknown` is 0. `A` is 1. Then `B` through `Z`, `Digit0` through `Digit9`, `Left`, `Right`, `Up`, `Down`, `Escape`, `Shift`, `Control`, and `Alt`. `Z` is 26, `Digit0` is 27, `Digit9` is 36, `Left` is 37, `Down` is 40, `Escape` is 41, `Shift` is 42, `Control` is 43, and `Alt` is 44. A left or right modifier is that same enumerator.
+
+### Event
+
+`include/rf/platform/event.hpp`
+
+```cpp
+struct Event
+{
+    EEventType type;
+    EKey key;
+    EMouseButton button;
+    std::uint32_t text_codepoint;
+    std::int32_t mouse_x;
+    std::int32_t mouse_y;
+    std::uint32_t width;
+    std::uint32_t height;
+};
+```
+
+The header includes the three enumerator headers. There are no default member initializers. Value-initialization zeroes every field. The record is trivially copyable and trivially destructible. `mouse_x` and `mouse_y` are client pixels from the top left. `width` and `height` are the client size in pixels. `text_codepoint` is a Unicode scalar. Fields an event does not use are zero.
+
+### Window desc
+
+`include/rf/platform/window_desc.hpp`
+
+```cpp
+struct WindowDesc
+{
+    const char* title;
+    std::uint32_t width;
+    std::uint32_t height;
+    bool visible;
+};
+```
+
+No default member initializers. Value-initialization is a null title, a zero size, and `visible == false`. The record is trivially copyable and trivially destructible. `title` points at UTF-8. `visible == false` is a hidden window.
+
+### GL context desc
+
+`include/rf/platform/gl_context_desc.hpp`
+
+```cpp
+struct GlContextDesc
+{
+    int major;
+    int minor;
+    bool core_profile;
+    bool debug;
+    bool offscreen;
+    std::uint32_t offscreen_width;
+    std::uint32_t offscreen_height;
+};
+```
+
+No default member initializers. Value-initialization zeroes every field. The record is trivially copyable and trivially destructible. A context request uses `major == 4`, `minor >= 1`, and `core_profile == true`.
+
+### Window
+
+`include/rf/platform/window.hpp`
+
+```cpp
+class Window
+{
+public:
+    Window();
+    ~Window();
+
+    Window(const Window&) = delete;
+    Window& operator=(const Window&) = delete;
+
+    Window(Window&& other);
+    Window& operator=(Window&& other);
+
+    EStatus create(const WindowDesc& desc);
+    EStatus destroy();
+    EStatus poll(Event* out, std::uint32_t capacity, std::uint32_t& count);
+    EStatus swap();
+
+private:
+    struct Native;
+    Native* native_ = nullptr;
+
+    EStatus open_native(const WindowDesc& desc);
+    void close_native();
+    EStatus pump_native();
+    EStatus drain_native(Event* out, std::uint32_t capacity, std::uint32_t& count);
+};
+```
+
+The header includes `EStatus.hpp` and forward-declares `WindowDesc` and `Event`. `EStatus` is `rf::core::EStatus`. `Native` is a private incomplete type defined in the platform `.cpp`. Copy is deleted. Move transfers the native window. A moved-from window is empty. The destructor closes an open window and does not throw. `open_native`, `close_native`, `pump_native`, and `drain_native` are private.
+
+`create` checks, in order. The first failure leaves the window unchanged.
+
+1. `title == nullptr` is `InvalidArgument`.
+2. `title` is not UTF-8 is `InvalidArgument`. An empty string is UTF-8.
+3. `width == 0`, `height == 0`, `width > 65535`, or `height > 65535` is `InvalidArgument`.
+4. The window is already open is `InvalidArgument`.
+5. The display cannot be opened, or the native window cannot be created, is `BackendFailure`. Nothing is left open. An allocation failure is `OutOfMemory`.
+
+On success the client size is the requested width and height. `visible == false` leaves the window unmapped on X11 and without `WS_VISIBLE` on Win32. `visible == true` shows it. `create` queues one `Resize` for that client size. A later platform size event that repeats the same size is not queued. A different size is appended. `destroy` then `create` opens again.
+
+`destroy` of a window that is not open is `Ok`. `destroy` of an open window closes it and returns `Ok`. A second `destroy` is `Ok`.
+
+`poll` checks, in order.
+
+1. The window is not open is `InvalidArgument`. `count` is unchanged and `out` is not written.
+2. `capacity > 0` and `out == nullptr` is `InvalidArgument`. `count` is unchanged.
+3. Otherwise the platform queue is pumped. `poll` writes `min(capacity, queued)` events, sets `count`, and removes those events. Events past `capacity` stay queued. `capacity == 0` writes nothing, sets `count` to 0, and leaves the queue in place. The return is `Ok`.
+
+Growing the queue fails as `OutOfMemory` and leaves `count` unchanged. There is no callback. Order is the queue order. It is not part of `command_hash`.
+
+`KeyDown` and `KeyUp` carry `EKey`. A key outside the set is `Unknown`. A key press that produces a Unicode scalar also appends `Text`. `MouseDown` and `MouseUp` use `Left`, `Middle`, and `Right`. Button 1 is `Left`, button 2 is `Middle`, button 3 is `Right`. The wheel is not an event. `Close` is queued when the user asks the window to close. The window stays open until `destroy`.
+
+`swap` on a window that is not open is `InvalidArgument`. `swap` on an open window is `Unsupported`. There is no GL drawable to present.
+
+Tests that call `create` successfully need a display. On Linux that is `DISPLAY`, including Xvfb. When `DISPLAY` is unset those tests skip, and `create` returns `BackendFailure`.
+
+### GL context
+
+`include/rf/platform/gl_context.hpp`
+
+```cpp
+class GlContext
+{
+public:
+    GlContext();
+    ~GlContext();
+
+    GlContext(const GlContext&) = delete;
+    GlContext& operator=(const GlContext&) = delete;
+
+    GlContext(GlContext&& other);
+    GlContext& operator=(GlContext&& other);
+
+    EStatus create(Window* window, const GlContextDesc& desc);
+    EStatus make_current();
+    EStatus destroy();
+
+private:
+    struct Native;
+    Native* native_ = nullptr;
+};
+```
+
+The header includes `EStatus.hpp` and forward-declares `Window` and `GlContextDesc`. Copy is deleted. Move transfers the context. A moved-from context is empty. The destructor calls `destroy` and does not throw.
+
+Opening a 4.1 context is not done here. `create` checks, in order, and does not open a display.
+
+1. This context is already open is `InvalidArgument`.
+2. `major != 4` or `minor < 1` is `Unsupported`. A request of 4.1, or of 4 with a higher minor, passes.
+3. `core_profile == false` is `Unsupported`. `debug` is not a check.
+4. `offscreen == false` and `window == nullptr` is `InvalidArgument`. The pointer is not dereferenced.
+5. `offscreen == true` and (`offscreen_width == 0`, `offscreen_height == 0`, or either extent `> 65535`) is `InvalidArgument`. The window pointer is not read.
+6. Otherwise `create` returns `Unsupported` and leaves the context closed.
+
+`make_current` returns `Unsupported`. `destroy` on a context that is not open is `Ok`. A second `destroy` is `Ok`. When context creation exists, `offscreen == true` ignores the window pointer: Linux uses a GLX pbuffer and Windows uses a hidden window. v1 does not accept a foreign `HWND` or X window.
 
 ## Version
 

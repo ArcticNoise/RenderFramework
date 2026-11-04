@@ -632,14 +632,12 @@ protected:
         context_.destroy();
     }
 
+    // The reference is this driver's own one-sprite submits, so the images
+    // are the same shader. One unorm8 level covers a rounding difference
+    // between the instanced draw and those submits.
     void expect_matches_reference(const rf::core::CommandStream& batched,
                                   const std::vector<std::uint8_t>& image)
     {
-        if (!renderer_is_llvmpipe())
-        {
-            GTEST_SKIP() << "instanced pixels are compared on llvmpipe";
-        }
-
         std::vector<std::uint8_t> reference(image.size(), 0);
 
         for (std::uint32_t index = 0; index < batched.instance_count; ++index)

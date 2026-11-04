@@ -1553,7 +1553,7 @@ Linux clear tests use the GLX pbuffer and, for the committed image, an RGBA8 fra
 
 ## Performance
 
-Targets, measured later by a harness outside the library (so the library still has no `std::chrono`):
+The budgets below are desktop targets. The harness records them and does not fail a run that is slower. `std::chrono` stays out of the libraries. The harness is a separate executable, so it may read the clock.
 
 | Scene | Budget |
 | --- | --- |
@@ -1561,7 +1561,29 @@ Targets, measured later by a harness outside the library (so the library still h
 | The same scene on the GPU, forward tiled, discrete GPU | frame median ≤ 4 ms, timer query, not llvmpipe |
 | Draw count for that scene, one layer | 8 instanced draws (one per material) plus the clear |
 
-The harness checks that `command_hash` matches the 1-thread hash on every sample. llvmpipe is for correctness, not for the GPU budget. The steady-state CPU check is a second build into pre-reserved stream storage that returns `Ok` without growing `draw_capacity` or `instance_capacity`.
+`rf_perf` is that harness. CMake option `RF_BUILD_PERF` defaults to ON. The executable is not a GoogleTest. `ctest` runs `rf_perf_smoke` as `rf_perf --sprites 8 --warmup 1 --samples 2`. The smoke checks the exit code and the line `hash_match 1`. It does not compare milliseconds to the table. `-DRF_BUILD_PERF=OFF` omits the executable and the smoke test.
+
+The default run is the table's scene: `--sprites 100000`, `--warmup 10`, `--samples 50`. `--threads` is N. The default N is `std::thread::hardware_concurrency`, or 1 when that value is 0. The harness times `build_commands` at `thread_count` 1 and at N. When N is not 8 it also times `thread_count` 8, the budget column. `--submit-warmup` and `--submit-samples` default to the CPU warmup and sample counts. The report prints the host name, the CPU model, the CPU count, median and p95 milliseconds, `draw_count`, `clipped_lights`, `ranges_used`, and `command_hash` as 16 lowercase hex digits.
+
+Each sample times the call only. The clock is `std::chrono::steady_clock`. Samples are sorted ascending. An odd count's median is the middle sample. An even count's median is the mean of the two middle samples. The p95 value is the sample at index `(count * 95 + 99) / 100 - 1`, which is `ceil(0.95 * count) - 1`.
+
+CPU times are the numbers to compare across machines. `gpu_budget_applies` is 0 when `GL_RENDERER` contains `llvmpipe` or when submit did not run. A llvmpipe submit time is not the 4 ms budget.
+
+`command_hash` is compared with the 1-thread hash on every warmup and every sample, at 1 thread, at N, and at 8 when that series runs. A mismatch exits non-zero. `submit` leaves the hash unchanged. `draw_capacity`, `instance_capacity`, and `tile_capacity` are reserved before the first build and stay unchanged after every build, including one further build after the samples. `draw_count` is `min(8, sprite_count)` when `sprite_count > 0`, and 0 when there are no sprites. `ranges_used` is `min(thread_count, sprite_count)` when there are sprites, and 0 otherwise.
+
+Scene generation is a pure function of the sprite count. It does not call `rand` and it does not read a clock.
+
+The camera is fixed. Center `(0, 0)`, `half_extent_y` 540, `aspect` `1920/1080`, viewport origin `(0, 0)`, viewport `1920×1080`, clear `(0, 0, 0, 0)`. `half_x` is `540 * aspect`. Every sprite center lies in that view, and each quad is smaller than its cell, so the sprites are all visible.
+
+Columns are the smallest `c >= 1` with `c * c * 9 >= sprite_count * 16`, and `c` is at most `sprite_count`. Rows are `ceil(sprite_count / columns)`. Sprite `i` is column `i % columns` and row `i / columns`. The cell splits the view by those counts. The sprite sits on the cell center. `width` and `height` are half the cell. `scale_x` and `scale_y` are 1. `rotation` is 0. `uv_rect` is `(0, 0, 1, 1)`. `color` is `(1, 1, 1, 1)`. `layer` is 0. The material index is `i % 8` and the generation is 1. A count below 8 leaves the higher materials unused, so the draw count equals the number of used materials.
+
+The eight materials are `Opaque` with `alpha_cutoff` 0. Material `i` stores albedo `TextureHandle{i, 1}` and normal `TextureHandle{8 + i, 1}`. With a display, the device creates those textures in that order: eight `1×1` `Rgba8Unorm` white texels `(255, 255, 255, 255)`, then eight `1×1` `Rgba8Normal` texels `(128, 128, 255, 255)`. The issued handles are those values. The first pipeline is `Opaque`, so its handle is `{0, 1}`, the blend slot `build_commands` writes. `frames_in_flight` is 2. `instance_capacity` is the sprite count.
+
+Lights do not scale with the sprite count. Index 0 is directional, direction `(0, -1)`, color `(1, 1, 1)`, intensity 1, tie 0. Indices 1 through 64 are point lights on an 8×8 grid of cell centers in the same view, range 400, color `(1, 1, 1)`, intensity `1 + (index - 1) * 0.01`, tie `index`. The tile grid is `ceil(1920 / 128)` by `ceil(1080 / 128)`.
+
+Sprites live on an ECS world and are copied with `rf::ecs::extract`. The world registers `SpriteRenderer`, its `thread_count` is 1, and `max_entities` is `sprite_count + 1`. The timed extract is that call. Materials and lights are already on the scene extract writes into. `build_commands` then runs on that scene. The stream's `materials` pointer is the scene material array. `build_commands` does not set that pointer.
+
+Submit opens an offscreen GL 4.1 core context at `1920×1080`, calls `begin_frame(0)` once, and times `submit`. With no display, submit is skipped, the CPU sections still run, and the process can still exit 0. A display that cannot create the context is a failure.
 
 Proposed caps, used by those budgets: 256 lights, 16 lights per tile, 4 directional lights, tile 128 px, 2 frames in flight.
 

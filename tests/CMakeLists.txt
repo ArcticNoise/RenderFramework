@@ -46,3 +46,14 @@ add_test(NAME rf_ecs_tests COMMAND rf_ecs_tests)
 add_test(NAME rf_gl_tests COMMAND rf_gl_tests)
 
 add_custom_target(rf_tests DEPENDS rf_core_tests rf_ecs_tests rf_gl_tests)
+
+if(TARGET rf_perf)
+    add_test(NAME rf_perf_smoke COMMAND rf_perf --sprites 8 --warmup 1 --samples 2)
+    set_tests_properties(
+        rf_perf_smoke
+        PROPERTIES
+            ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1"
+            PASS_REGULAR_EXPRESSION "hash_match 1"
+            TIMEOUT 180)
+    add_dependencies(rf_tests rf_perf)
+endif()

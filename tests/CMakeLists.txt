@@ -8,6 +8,7 @@ add_executable(
     core/frame_ring_test.cpp
     core/sort_key_test.cpp)
 target_link_libraries(rf_core_tests PRIVATE Rendering.Core GTest::gtest_main rf_warnings)
+rf_msvc_no_exceptions(rf_core_tests)
 
 add_executable(
     rf_ecs_tests
@@ -15,9 +16,11 @@ add_executable(
     ecs/late_system_test.cpp
     ecs/extract_test.cpp)
 target_link_libraries(rf_ecs_tests PRIVATE Rendering.ECS GTest::gtest_main rf_warnings)
+rf_msvc_no_exceptions(rf_ecs_tests)
 
 add_executable(rf_gl_tests gl/module_info_test.cpp gl/window_test.cpp gl/gl_context_test.cpp)
 target_link_libraries(rf_gl_tests PRIVATE Rendering.Backend.OpenGL GTest::gtest_main rf_warnings)
+rf_msvc_no_exceptions(rf_gl_tests)
 if(WIN32)
     find_package(OpenGL REQUIRED)
     target_link_libraries(rf_gl_tests PRIVATE OpenGL::GL)

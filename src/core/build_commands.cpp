@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <numbers>
 #include <rf/core/EBlendMode.hpp>
 #include <rf/core/ELightType.hpp>
@@ -93,12 +95,167 @@ namespace
         CachedBlock orders;
         CachedBlock instances;
         CachedBlock sorted;
+        CachedBlock span_counts;
     };
 
     ThreadBlocks& thread_blocks()
     {
         static thread_local ThreadBlocks blocks;
         return blocks;
+    }
+
+    struct PoolSync
+    {
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::condition_variable ready_cv;
+        std::condition_variable done_cv;
+        void (*fn)(void*, std::uint32_t) = nullptr;
+        void* ctx = nullptr;
+        std::uint32_t epoch = 0;
+        std::uint32_t live = 0;
+        std::uint32_t finished = 0;
+        std::uint32_t ready = 0;
+        bool stop = false;
+    };
+
+    struct WorkerPool
+    {
+        std::vector<std::thread> threads;
+        PoolSync sync;
+
+        ~WorkerPool()
+        {
+            {
+                std::lock_guard<std::mutex> lock(sync.mutex);
+                sync.stop = true;
+                ++sync.epoch;
+            }
+
+            sync.wake.notify_all();
+
+            for (std::thread& thread : threads)
+            {
+                if (thread.joinable())
+                {
+                    thread.join();
+                }
+            }
+        }
+
+        void loop(std::uint32_t index)
+        {
+            {
+                std::lock_guard<std::mutex> lock(sync.mutex);
+                ++sync.ready;
+            }
+
+            sync.ready_cv.notify_all();
+            std::uint32_t seen = 0;
+
+            for (;;)
+            {
+                void (*fn)(void*, std::uint32_t) = nullptr;
+                void* ctx = nullptr;
+                bool participate = false;
+
+                {
+                    std::unique_lock<std::mutex> lock(sync.mutex);
+                    sync.wake.wait(lock,
+                                   [&]()
+                                   {
+                                       return sync.stop || sync.epoch != seen;
+                                   });
+
+                    if (sync.stop)
+                    {
+                        return;
+                    }
+
+                    seen = sync.epoch;
+                    participate = index < sync.live;
+
+                    if (participate)
+                    {
+                        fn = sync.fn;
+                        ctx = sync.ctx;
+                    }
+                }
+
+                if (participate)
+                {
+                    fn(ctx, index);
+                }
+
+                if (participate)
+                {
+                    std::lock_guard<std::mutex> lock(sync.mutex);
+                    ++sync.finished;
+
+                    if (sync.finished == sync.live)
+                    {
+                        sync.done_cv.notify_one();
+                    }
+                }
+            }
+        }
+
+        void ensure(std::uint32_t background)
+        {
+            while (threads.size() < background)
+            {
+                const std::uint32_t index = static_cast<std::uint32_t>(threads.size()) + 1u;
+                threads.emplace_back(
+                    [this, index]()
+                    {
+                        loop(index);
+                    });
+            }
+
+            std::unique_lock<std::mutex> lock(sync.mutex);
+            sync.ready_cv.wait(lock,
+                               [&]()
+                               {
+                                   return sync.ready >= threads.size();
+                               });
+        }
+
+        void run(std::uint32_t workers, void (*fn)(void*, std::uint32_t), void* ctx)
+        {
+            if (workers <= 1u)
+            {
+                fn(ctx, 0u);
+                return;
+            }
+
+            ensure(workers - 1u);
+
+            {
+                std::lock_guard<std::mutex> lock(sync.mutex);
+                sync.fn = fn;
+                sync.ctx = ctx;
+                sync.live = workers;
+                sync.finished = 0;
+                ++sync.epoch;
+            }
+
+            sync.wake.notify_all();
+            fn(ctx, 0u);
+
+            std::unique_lock<std::mutex> lock(sync.mutex);
+            ++sync.finished;
+            sync.done_cv.wait(lock,
+                              [&]()
+                              {
+                                  return sync.finished == sync.live;
+                              });
+        }
+    };
+
+    WorkerPool& worker_pool()
+    {
+        static thread_local WorkerPool pool;
+        return pool;
     }
 
     struct SpriteOrderStore
@@ -273,8 +430,16 @@ namespace
 
     void write_instance(const SpriteInstance& sprite, GpuSpriteInstance& instance)
     {
-        const float sine = std::sin(sprite.rotation);
-        const float cosine = std::cos(sprite.rotation);
+        // rotation 0 (and -0) is cos 1, sin 0. Multiply keeps Inf*0 as NaN.
+        float sine = 0.0f;
+        float cosine = 1.0f;
+
+        if (sprite.rotation != 0.0f)
+        {
+            sine = std::sin(sprite.rotation);
+            cosine = std::cos(sprite.rotation);
+        }
+
         instance.world_xx = canonical_float(sprite.scale_x * sprite.width * cosine);
         instance.world_xy = canonical_float(-sprite.scale_y * sprite.height * sine);
         instance.world_tx = canonical_float(sprite.x);
@@ -1065,6 +1230,228 @@ namespace
         return clipped;
     }
 
+    void write_frame(const RenderScene& scene,
+                     const CameraMatrices& matrices,
+                     std::uint32_t batch_count,
+                     std::uint32_t ranges_used,
+                     const LightGrid& grid,
+                     CommandStream& out)
+    {
+        out.clear_r = canonical_float(scene.camera.clear_r);
+        out.clear_g = canonical_float(scene.camera.clear_g);
+        out.clear_b = canonical_float(scene.camera.clear_b);
+        out.clear_a = canonical_float(scene.camera.clear_a);
+
+        for (std::uint32_t i = 0; i < 16; ++i)
+        {
+            out.camera.clip[i] = canonical_float(matrices.clip[i]);
+        }
+
+        out.draw_count = batch_count;
+        out.instance_count = scene.sprite_count;
+        out.viewport_x = scene.camera.viewport_x;
+        out.viewport_y = scene.camera.viewport_y;
+        out.viewport_width = scene.camera.viewport_width;
+        out.viewport_height = scene.camera.viewport_height;
+        out.lights = scene.lights;
+        out.light_count = scene.light_count;
+        out.stats.sprite_count = scene.sprite_count;
+        out.stats.batch_count = batch_count;
+        out.stats.ranges_used = ranges_used;
+
+        if (grid.active)
+        {
+            out.stats.clipped_lights = fill_light_tiles(scene, grid, out);
+        }
+        else
+        {
+            out.tiles_x = 0;
+            out.tiles_y = 0;
+            out.tile_count = 0;
+            out.stats.clipped_lights = 0;
+        }
+    }
+
+    struct AxisBins
+    {
+        std::uint32_t count[256];
+        std::uint32_t first[256];
+        std::uint32_t max_material;
+        std::uint32_t batches;
+        std::uint64_t group;
+        std::uint64_t prev_lo;
+        bool eligible;
+        bool bad_product;
+        bool started;
+    };
+
+    void note_axis(AxisBins& bins,
+                   std::uint32_t index,
+                   const SpriteInstance& sprite,
+                   const SpriteKey& key)
+    {
+        if (sprite.rotation != 0.0f)
+        {
+            bins.eligible = false;
+        }
+        else if (!finite_float(sprite.scale_x * sprite.width) ||
+                 !finite_float(sprite.scale_y * sprite.height))
+        {
+            bins.bad_product = true;
+        }
+
+        if (!bins.eligible)
+        {
+            return;
+        }
+
+        const std::uint32_t material = static_cast<std::uint32_t>(key.hi);
+
+        if (material >= 256u)
+        {
+            bins.eligible = false;
+            return;
+        }
+
+        if (!bins.started)
+        {
+            bins.group = key.hi >> 32;
+            bins.started = true;
+        }
+        else if ((key.hi >> 32) != bins.group || key.lo < bins.prev_lo)
+        {
+            bins.eligible = false;
+            return;
+        }
+
+        if (bins.count[material] == 0u)
+        {
+            bins.first[material] = index;
+            ++bins.batches;
+        }
+
+        ++bins.count[material];
+
+        if (material > bins.max_material)
+        {
+            bins.max_material = material;
+        }
+
+        bins.prev_lo = key.lo;
+    }
+
+    struct ScatterJob
+    {
+        const SpriteInstance* sprites;
+        GpuSpriteInstance* dest;
+        std::uint32_t* cursor;
+        std::uint32_t begin;
+        std::uint32_t end;
+    };
+
+    void run_scatter(ScatterJob* job)
+    {
+        for (std::uint32_t index = job->begin; index < job->end; ++index)
+        {
+            const SpriteInstance& sprite = job->sprites[index];
+            write_instance(sprite, job->dest[job->cursor[sprite.material.index]++]);
+        }
+    }
+
+    struct ScatterCtx
+    {
+        ScatterJob* jobs;
+    };
+
+    void run_scatter_at(void* opaque, std::uint32_t worker)
+    {
+        run_scatter(&(static_cast<ScatterCtx*>(opaque)->jobs[worker]));
+    }
+
+    void write_axis_instances(const RenderScene& scene,
+                              const AxisBins& bins,
+                              GpuSpriteInstance* dest,
+                              std::uint32_t ranges,
+                              std::uint32_t* span_counts)
+    {
+        if (ranges <= 1u || span_counts == nullptr)
+        {
+            std::uint32_t cursor[256];
+            std::uint32_t sum = 0;
+
+            for (std::uint32_t bin = 0; bin <= bins.max_material; ++bin)
+            {
+                cursor[bin] = sum;
+                sum += bins.count[bin];
+            }
+
+            for (std::uint32_t index = 0; index < scene.sprite_count; ++index)
+            {
+                const SpriteInstance& sprite = scene.sprites[index];
+                write_instance(sprite, dest[cursor[sprite.material.index]++]);
+            }
+
+            return;
+        }
+
+        std::uint32_t* cursors = span_counts + static_cast<std::size_t>(ranges) * 256u;
+        std::uint32_t packed = 0;
+
+        for (std::uint32_t bin = 0; bin <= bins.max_material; ++bin)
+        {
+            std::uint32_t within = 0;
+
+            for (std::uint32_t worker = 0; worker < ranges; ++worker)
+            {
+                cursors[static_cast<std::size_t>(worker) * 256u + bin] = packed + within;
+                within += span_counts[static_cast<std::size_t>(worker) * 256u + bin];
+            }
+
+            packed += bins.count[bin];
+        }
+
+        ScatterJob jobs[64];
+
+        for (std::uint32_t worker = 0; worker < ranges; ++worker)
+        {
+            jobs[worker].sprites = scene.sprites;
+            jobs[worker].dest = dest;
+            jobs[worker].cursor = cursors + static_cast<std::size_t>(worker) * 256u;
+            jobs[worker].begin = span_begin(worker, scene.sprite_count, ranges);
+            jobs[worker].end = span_begin(worker + 1u, scene.sprite_count, ranges);
+        }
+
+        ScatterCtx scatter{jobs};
+        worker_pool().run(ranges, run_scatter_at, &scatter);
+    }
+
+    void write_axis_draws(const RenderScene& scene,
+                          const SpriteOrder* order,
+                          const AxisBins& bins,
+                          CommandStream& out)
+    {
+        std::uint32_t draw_index = 0;
+        std::uint32_t instance_cursor = 0;
+
+        for (std::uint32_t bin = 0; bin <= bins.max_material; ++bin)
+        {
+            if (bins.count[bin] == 0u)
+            {
+                continue;
+            }
+
+            const std::uint32_t source = bins.first[bin];
+            write_draw(order[source],
+                       scene.sprites[source],
+                       draw_index,
+                       instance_cursor,
+                       bins.count[bin],
+                       out.draws[draw_index]);
+            instance_cursor += bins.count[bin];
+            ++draw_index;
+        }
+    }
+
     void write_stream(const RenderScene& scene,
                       const CameraMatrices& matrices,
                       const SpriteOrder* order,
@@ -1107,39 +1494,166 @@ namespace
             ++draw_index;
         }
 
-        out.clear_r = canonical_float(scene.camera.clear_r);
-        out.clear_g = canonical_float(scene.camera.clear_g);
-        out.clear_b = canonical_float(scene.camera.clear_b);
-        out.clear_a = canonical_float(scene.camera.clear_a);
+        write_frame(scene, matrices, batch_count, ranges_used, grid, out);
+    }
 
-        for (std::uint32_t i = 0; i < 16; ++i)
+    struct EvalSpan
+    {
+        AxisBins bins;
+        std::uint64_t first_lo;
+        std::uint64_t last_lo;
+        EStatus status;
+        std::uint32_t fail_at;
+        std::uint32_t begin;
+        std::uint32_t end;
+        bool saw;
+    };
+
+    struct EvalCtx
+    {
+        const RenderScene* scene;
+        SpriteOrder* orders;
+        EvalSpan* spans;
+    };
+
+    struct EvalTls
+    {
+        EvalSpan spans[64];
+    };
+
+    EvalTls& eval_tls()
+    {
+        static thread_local EvalTls tls;
+        return tls;
+    }
+
+    void run_eval(void* opaque, std::uint32_t worker)
+    {
+        EvalCtx* ctx = static_cast<EvalCtx*>(opaque);
+        EvalSpan& span = ctx->spans[worker];
+        span.bins = {};
+        span.bins.eligible = true;
+        span.status = EStatus::Ok;
+        span.fail_at = 0;
+        span.saw = false;
+
+        for (std::uint32_t index = span.begin; index < span.end; ++index)
         {
-            out.camera.clip[i] = canonical_float(matrices.clip[i]);
+            SpriteKey key{};
+            const EStatus status = evaluate_sprite(*ctx->scene, ctx->scene->sprites[index], key);
+
+            if (status != EStatus::Ok)
+            {
+                span.status = status;
+                span.fail_at = index;
+                return;
+            }
+
+            ctx->orders[index].index = index;
+            ctx->orders[index].key = key;
+
+            if (!span.saw)
+            {
+                span.first_lo = key.lo;
+                span.saw = true;
+            }
+
+            span.last_lo = key.lo;
+            note_axis(span.bins, index, ctx->scene->sprites[index], key);
+        }
+    }
+
+    EStatus eval_parallel(const RenderScene& scene,
+                          SpriteOrder* orders,
+                          std::uint32_t ranges,
+                          std::uint32_t* span_counts,
+                          AxisBins& bins)
+    {
+        EvalSpan* spans = eval_tls().spans;
+        EvalCtx ctx{&scene, orders, spans};
+
+        for (std::uint32_t worker = 0; worker < ranges; ++worker)
+        {
+            spans[worker].begin = span_begin(worker, scene.sprite_count, ranges);
+            spans[worker].end = span_begin(worker + 1u, scene.sprite_count, ranges);
         }
 
-        out.draw_count = batch_count;
-        out.instance_count = scene.sprite_count;
-        out.viewport_x = scene.camera.viewport_x;
-        out.viewport_y = scene.camera.viewport_y;
-        out.viewport_width = scene.camera.viewport_width;
-        out.viewport_height = scene.camera.viewport_height;
-        out.lights = scene.lights;
-        out.light_count = scene.light_count;
-        out.stats.sprite_count = scene.sprite_count;
-        out.stats.batch_count = batch_count;
-        out.stats.ranges_used = ranges_used;
+        worker_pool().run(ranges, run_eval, &ctx);
 
-        if (grid.active)
+        EStatus failure = EStatus::Ok;
+        std::uint32_t failure_at = 0;
+        bool failed = false;
+
+        for (std::uint32_t worker = 0; worker < ranges; ++worker)
         {
-            out.stats.clipped_lights = fill_light_tiles(scene, grid, out);
+            if (spans[worker].status == EStatus::Ok)
+            {
+                continue;
+            }
+
+            if (!failed || spans[worker].fail_at < failure_at)
+            {
+                failed = true;
+                failure = spans[worker].status;
+                failure_at = spans[worker].fail_at;
+            }
         }
-        else
+
+        if (failed)
         {
-            out.tiles_x = 0;
-            out.tiles_y = 0;
-            out.tile_count = 0;
-            out.stats.clipped_lights = 0;
+            return failure;
         }
+
+        bins = {};
+        bins.eligible = true;
+
+        for (std::uint32_t worker = 0; worker < ranges; ++worker)
+        {
+            const EvalSpan& span = spans[worker];
+
+            if (!span.bins.eligible)
+            {
+                bins.eligible = false;
+            }
+
+            if (span.bins.bad_product)
+            {
+                bins.bad_product = true;
+            }
+
+            if (worker > 0u && span.saw && spans[worker - 1u].saw &&
+                (span.bins.group != spans[0].bins.group ||
+                 spans[worker - 1u].last_lo > span.first_lo))
+            {
+                bins.eligible = false;
+            }
+
+            for (std::uint32_t bin = 0; bin < 256u; ++bin)
+            {
+                const std::uint32_t count = span.bins.count[bin];
+                span_counts[static_cast<std::size_t>(worker) * 256u + bin] = count;
+
+                if (count == 0u)
+                {
+                    continue;
+                }
+
+                if (bins.count[bin] == 0u)
+                {
+                    bins.first[bin] = span.bins.first[bin];
+                    ++bins.batches;
+                }
+
+                bins.count[bin] += count;
+
+                if (bin > bins.max_material)
+                {
+                    bins.max_material = bin;
+                }
+            }
+        }
+
+        return EStatus::Ok;
     }
 } // namespace
 
@@ -1174,6 +1688,8 @@ namespace rf::core
 
         SpriteOrderStore store;
         bool sort_oom = false;
+        AxisBins bins{};
+        bins.eligible = true;
 
         if (scene.sprite_count > 0)
         {
@@ -1197,20 +1713,50 @@ namespace rf::core
             sort_oom = store.data == nullptr;
         }
 
-        for (std::uint32_t i = 0; i < scene.sprite_count; ++i)
+        const std::uint32_t ranges_used = ranges_for(desc.thread_count, scene.sprite_count);
+        constexpr std::uint32_t k_span_cap = 64;
+        std::uint32_t* span_counts = nullptr;
+
+        if (ranges_used > 1u && ranges_used <= k_span_cap && scene.sprite_count > 1u)
         {
-            SpriteKey key{};
-            const EStatus status = evaluate_sprite(scene, scene.sprites[i], key);
+            const std::size_t words = static_cast<std::size_t>(ranges_used) * 256u;
+            span_counts = static_cast<std::uint32_t*>(
+                thread_blocks().span_counts.ensure(words * 2u * sizeof(std::uint32_t)));
+
+            if (span_counts != nullptr)
+            {
+                std::memset(span_counts, 0, words * sizeof(std::uint32_t));
+            }
+        }
+
+        if (span_counts != nullptr && store.data != nullptr)
+        {
+            const EStatus status = eval_parallel(scene, store.data, ranges_used, span_counts, bins);
 
             if (status != EStatus::Ok)
             {
                 return status;
             }
-
-            if (store.data != nullptr)
+        }
+        else
+        {
+            for (std::uint32_t i = 0; i < scene.sprite_count; ++i)
             {
-                store.data[i].index = i;
-                store.data[i].key = key;
+                SpriteKey key{};
+                const EStatus status = evaluate_sprite(scene, scene.sprites[i], key);
+
+                if (status != EStatus::Ok)
+                {
+                    return status;
+                }
+
+                if (store.data != nullptr)
+                {
+                    store.data[i].index = i;
+                    store.data[i].key = key;
+                }
+
+                note_axis(bins, i, scene.sprites[i], key);
             }
         }
 
@@ -1238,7 +1784,6 @@ namespace rf::core
         }
 
         InstanceStore instances;
-        const std::uint32_t ranges_used = ranges_for(desc.thread_count, scene.sprite_count);
 
         if (scene.sprite_count > 0)
         {
@@ -1248,6 +1793,42 @@ namespace rf::core
             {
                 return allocated;
             }
+        }
+
+        if (bins.eligible && scene.sprite_count > 1u && store.data != nullptr)
+        {
+            if (bins.batches > 65536u)
+            {
+                return EStatus::OutOfCapacity;
+            }
+
+            if (bins.batches > out.draw_capacity)
+            {
+                return EStatus::OutOfCapacity;
+            }
+
+            if (bins.batches > 0u && out.draws == nullptr)
+            {
+                return EStatus::InvalidArgument;
+            }
+
+            if (bins.bad_product)
+            {
+                return EStatus::InvalidArgument;
+            }
+
+            LightGrid grid{};
+            const EStatus lights = prepare_light_grid(scene, out, grid);
+
+            if (lights != EStatus::Ok)
+            {
+                return lights;
+            }
+
+            write_axis_instances(scene, bins, out.instances, ranges_used, span_counts);
+            write_axis_draws(scene, store.data, bins, out);
+            write_frame(scene, matrices, bins.batches, ranges_used, grid, out);
+            return EStatus::Ok;
         }
 
         if (scene.sprite_count > 1u)

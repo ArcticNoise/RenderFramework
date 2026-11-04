@@ -1140,3 +1140,80 @@ TEST(CommandBuild, one_thread_matches_n_threads)
     EXPECT_EQ(empty_eight.stream.stats.ranges_used, 0u);
     EXPECT_EQ(empty_one.stream.command_hash(), empty_scene_hash());
 }
+
+TEST(CommandBuild, axis_aligned_one_thread_matches_n_threads)
+{
+    SceneBuf scene;
+    scene.scene.camera = empty_camera();
+    scene.materials.push_back(material(rf::core::EBlendMode::Opaque));
+    scene.materials.push_back(material(rf::core::EBlendMode::Opaque));
+    scene.materials.push_back(material(rf::core::EBlendMode::Opaque));
+
+    constexpr std::uint32_t k_count = 64;
+
+    for (std::uint32_t index = 0; index < k_count; ++index)
+    {
+        scene.sprites.push_back(sprite_at(index % 3u, index + 1u, static_cast<float>(index)));
+    }
+
+    scene.bind();
+    StreamBuf one(k_count, k_count);
+    ASSERT_EQ(build_at(scene.scene, 1u, one.stream), rf::core::EStatus::Ok);
+    EXPECT_EQ(one.stream.draw_count, 3u);
+    EXPECT_EQ(one.stream.stats.ranges_used, 1u);
+
+    const std::uint32_t thread_counts[] = {2u, 3u, 4u, 7u, 8u, 17u, 64u};
+
+    for (const std::uint32_t threads : thread_counts)
+    {
+        StreamBuf built(k_count, k_count);
+        ASSERT_EQ(build_at(scene.scene, threads, built.stream), rf::core::EStatus::Ok);
+        expect_same_commands(one.stream, built.stream);
+        EXPECT_EQ(built.stream.stats.ranges_used, threads);
+    }
+
+    SceneBuf gap;
+    gap.scene.camera = empty_camera();
+    gap.materials.push_back(material(rf::core::EBlendMode::Opaque));
+    gap.materials.push_back(material(rf::core::EBlendMode::Opaque));
+    gap.materials.push_back(material(rf::core::EBlendMode::Opaque));
+    const std::uint32_t gap_materials[] = {0u, 2u, 0u, 2u, 0u};
+
+    for (std::uint32_t index = 0; index < 5u; ++index)
+    {
+        gap.sprites.push_back(
+            sprite_at(gap_materials[index], index + 1u, static_cast<float>(index)));
+    }
+
+    gap.bind();
+    StreamBuf gap_one(2u, 5u);
+    StreamBuf gap_four(2u, 5u);
+    ASSERT_EQ(build_at(gap.scene, 1u, gap_one.stream), rf::core::EStatus::Ok);
+    ASSERT_EQ(build_at(gap.scene, 4u, gap_four.stream), rf::core::EStatus::Ok);
+    expect_same_commands(gap_one.stream, gap_four.stream);
+    EXPECT_EQ(gap_one.stream.draw_count, 2u);
+    EXPECT_EQ(gap_four.stream.stats.ranges_used, 4u);
+}
+
+TEST(CommandBuild, axis_aligned_non_finite_product_leaves_stream)
+{
+    SceneBuf scene;
+    scene.scene.camera = empty_camera();
+    scene.materials.push_back(material(rf::core::EBlendMode::Opaque));
+
+    for (std::uint32_t index = 0; index < 8u; ++index)
+    {
+        scene.sprites.push_back(sprite_at(0u, index + 1u, static_cast<float>(index)));
+    }
+
+    scene.sprites[5].scale_x = 1.0e30f;
+    scene.sprites[5].width = 1.0e30f;
+    scene.bind();
+    StreamBuf storage(1, 8);
+    mark(storage.stream);
+    storage.instances[0].world_tx = 42.0f;
+    const rf::core::CommandStream before = storage.stream;
+    EXPECT_EQ(build_at(scene.scene, 4u, storage.stream), rf::core::EStatus::InvalidArgument);
+    expect_unchanged(before, storage.stream);
+    EXPECT_EQ(bits(storage.instances[0].world_tx), bits(42.0f));
+}

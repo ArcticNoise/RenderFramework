@@ -69,6 +69,18 @@ namespace
         return false;
     }
 
+    // cmd.exe treats single quotes as ordinary characters. generic_string
+    // keeps the path on one separator so the quoted argument is one token.
+    std::string shell_quote(const std::filesystem::path& path)
+    {
+        const std::string text = path.generic_string();
+#if defined(_WIN32)
+        return "\"" + text + "\"";
+#else
+        return "'" + text + "'";
+#endif
+    }
+
     const char* platform_command()
     {
 #if defined(_WIN32)
@@ -321,8 +333,8 @@ TEST(GlLoader, generator_is_deterministic)
     const auto run = [&](const std::filesystem::path& out)
     {
         const std::filesystem::path log = out / "log.txt";
-        const std::string command = "python3 '" + script.string() + "' --out '" + out.string() +
-                                    "' >'" + log.string() + "' 2>&1";
+        const std::string command = "python3 " + shell_quote(script) + " --out " +
+                                    shell_quote(out) + " >" + shell_quote(log) + " 2>&1";
         const int status = std::system(command.c_str());
 
         if (status != 0)

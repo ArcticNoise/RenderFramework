@@ -219,7 +219,7 @@ namespace
     };
 } // namespace
 
-TEST(GlDevice, uninit_rejects_use_and_a_draw_submit_is_unsupported)
+TEST(GlDevice, uninit_rejects_use_and_a_null_draw_list_is_invalid)
 {
     rf::gl::GlDevice device;
     EXPECT_EQ(device.frame_ring().resolve(k_sentinel_texture), rf::core::EStatus::InvalidArgument);
@@ -270,7 +270,7 @@ TEST(GlDevice, uninit_rejects_use_and_a_draw_submit_is_unsupported)
 
     ASSERT_EQ(device.init(device_desc(1, 1, 1)), rf::core::EStatus::Ok);
     pending.clear_r = 0.0f;
-    EXPECT_EQ(device.submit(pending), rf::core::EStatus::Unsupported);
+    EXPECT_EQ(device.submit(pending), rf::core::EStatus::InvalidArgument);
     EXPECT_EQ(device.init(device_desc(1, 1, 1)), rf::core::EStatus::InvalidArgument);
 }
 

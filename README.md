@@ -56,4 +56,26 @@ Context tests create an offscreen OpenGL 4.1 core context. On Linux that is a GL
 
 Device tests create textures, buffers, and pipelines on that offscreen context. Checks that only reject a bad description, a stale handle, or a bad frame count do not need a display. Create, upload, and shader tests skip when `DISPLAY` is unset or a 4.1 core context cannot be created.
 
+A shaded sprite submits one instanced draw. The committed images are `tests/gl/golden/sprite_1x1.rgba` and `tests/gl/golden/sprite_4x4.rgba`: ASCII `width height`, then `R G B A` in `glReadPixels` order. They were computed from the lighting formula in `docs/design.md` and checked on llvmpipe. Channel tolerance is 1. When `GL_RENDERER` does not contain `llvmpipe`, that comparison is skipped after an exact clear check.
+
+```sh
+LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ctest --test-dir build --output-on-failure
+```
+
 The GL loader sources `src/gl/generated/gl_functions.hpp` and `gl_functions.cpp` are committed. Configure and build do not run `tools/gen_gl_loader.py` and do not download the registry. The pins are `tools/khronos/gl.xml`, `glx.xml`, and `wgl.xml` (Apache-2.0), with the upstream URL and SHA-256 in `tools/gl_loader.lock`. Regenerate by hand, when that pin changes, with `python3 tools/gen_gl_loader.py`. That command needs `clang-format` on `PATH`. The loader is not a public header.
+
+## Performance harness
+
+`rf_perf` times `rf::ecs::extract`, `build_commands`, and `submit` from outside the libraries. It is not a GoogleTest. It prints median and p95 milliseconds and does not fail when a run is slower than the budgets in `docs/design.md`. The scene, the hash check, and the report fields are specified there. CPU times are the numbers to compare. A llvmpipe submit time is not the GPU budget.
+
+`RF_BUILD_PERF` defaults to ON. `-DRF_BUILD_PERF=OFF` omits the executable. The smoke test `rf_perf_smoke` runs `rf_perf --sprites 8 --warmup 1 --samples 2` and checks `hash_match 1`. It does not check milliseconds. Submit in that smoke needs `DISPLAY` (Xvfb is enough). With no display the CPU sections still run and submit is skipped.
+
+Measure a Release build:
+
+```sh
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release
+cmake --build build/release --target rf_perf --parallel
+LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ./build/release/rf_perf
+```
+
+`--threads` sets N. The default is the machine's hardware concurrency, or 1 when that value is 0. The binary also times `thread_count` 1, and `thread_count` 8 when N is not 8. `--warmup` defaults to 10 and `--samples` to 50. `--submit-warmup` and `--submit-samples` default to those same counts. The report includes the host name and the CPU count.

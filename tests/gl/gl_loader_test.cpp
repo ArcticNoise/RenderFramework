@@ -14,6 +14,7 @@
 #include <rf/platform/gl_context_desc.hpp>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 #if defined(_WIN32)
 #include <process.h>
@@ -79,6 +80,18 @@ namespace
 #else
         return "'" + text + "'";
 #endif
+    }
+
+    bool clang_format_on_path()
+    {
+        const std::filesystem::path log =
+            std::filesystem::temp_directory_path() / "rf-clang-format-probe.txt";
+        const std::string command =
+            shell_quote("clang-format") + " --version >" + shell_quote(log) + " 2>&1";
+        const int status = std::system(command.c_str());
+        std::error_code ignored;
+        std::filesystem::remove(log, ignored);
+        return status == 0;
     }
 
     const char* platform_command()
@@ -312,6 +325,11 @@ TEST(GlLoader, generated_header_is_gl_41_core)
 
 TEST(GlLoader, generator_is_deterministic)
 {
+    if (!clang_format_on_path())
+    {
+        GTEST_SKIP() << "clang-format was not found on PATH";
+    }
+
     const std::filesystem::path root{RF_SOURCE_DIR};
     const auto pid = static_cast<long long>(
 #if defined(_WIN32)

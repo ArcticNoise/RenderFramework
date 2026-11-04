@@ -545,12 +545,16 @@ def cpp_text(commands: list[tuple[str, str, tuple[tuple[str, str], ...]]]) -> st
 
 
 def format_cpp(path: Path) -> None:
-    completed = subprocess.run(
-        ["clang-format", "-i", f"--style=file:{STYLE_PATH}", str(path)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        completed = subprocess.run(
+            ["clang-format", "-i", f"--style=file:{STYLE_PATH}", str(path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        fail("clang-format was not found on PATH")
+        return
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout).strip()
         fail(f"clang-format failed for {path}: {detail}")

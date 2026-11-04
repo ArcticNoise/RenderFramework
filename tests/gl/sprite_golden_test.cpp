@@ -218,24 +218,28 @@ namespace
         return !(in >> extra);
     }
 
-    void expect_within_one(const std::vector<std::uint8_t>& got,
-                           const std::vector<std::uint8_t>& golden)
+    // The shader's sqrt, normalize, and sRGB pow are fp32. A GPU may disagree
+    // with std::pow by a couple of unorm8 levels after the final round.
+    constexpr int k_shade_tolerance = 3;
+
+    void expect_channel(std::uint8_t got, int want, int tolerance)
     {
-        ASSERT_EQ(got.size(), golden.size());
+        const int delta = static_cast<int>(got) > want ? static_cast<int>(got) - want
+                                                       : want - static_cast<int>(got);
+        EXPECT_LE(delta, tolerance) << static_cast<int>(got) << " vs " << want;
+    }
 
-        for (std::size_t index = 0; index < got.size(); ++index)
-        {
-            const int delta = got[index] > golden[index]
-                                  ? static_cast<int>(got[index] - golden[index])
-                                  : static_cast<int>(golden[index] - got[index]);
-            EXPECT_LE(delta, 1) << index << " got " << static_cast<int>(got[index]) << " golden "
-                                << static_cast<int>(golden[index]);
-
-            if (delta > 1)
-            {
-                return;
-            }
-        }
+    void expect_shade(const std::vector<std::uint8_t>& pixels,
+                      std::size_t offset,
+                      int red,
+                      int green,
+                      int blue)
+    {
+        ASSERT_LT(offset + 3, pixels.size());
+        expect_channel(pixels[offset], red, k_shade_tolerance);
+        expect_channel(pixels[offset + 1], green, k_shade_tolerance);
+        expect_channel(pixels[offset + 2], blue, k_shade_tolerance);
+        expect_channel(pixels[offset + 3], 255, 0);
     }
 
     rf::gl::GlDeviceDesc cpu_desc(std::uint32_t instance_capacity)
@@ -822,11 +826,6 @@ TEST_F(SpriteGpu, center_pixel_matches_the_golden)
     EXPECT_EQ(pixels[2], 128);
     EXPECT_EQ(pixels[3], 255);
 
-    if (!renderer_is_llvmpipe())
-    {
-        GTEST_SKIP() << "shaded golden is llvmpipe only";
-    }
-
     rf::core::Camera camera{};
     camera.center_x = 0.0625f;
     camera.center_y = 0.0625f;
@@ -851,20 +850,11 @@ TEST_F(SpriteGpu, center_pixel_matches_the_golden)
     EXPECT_EQ(prepared.stream.command_hash(), hash);
     EXPECT_EQ(rf::gl::glGetError(), 0u);
     ASSERT_TRUE(read_pixels(1, 1, pixels));
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    std::vector<std::uint8_t> golden;
-    ASSERT_TRUE(load_golden(k_center_path, width, height, golden));
-    expect_within_one(pixels, golden);
+    expect_shade(pixels, 0, directional_red(), 0, 0);
 }
 
 TEST_F(SpriteGpu, y_up_center_pivot_matches_the_golden)
 {
-    if (!renderer_is_llvmpipe())
-    {
-        GTEST_SKIP() << "shaded golden is llvmpipe only";
-    }
-
     ColorTarget target;
     ASSERT_TRUE(target.bind(4, 4));
     rf::core::Camera camera{};
@@ -885,20 +875,34 @@ TEST_F(SpriteGpu, y_up_center_pivot_matches_the_golden)
     ASSERT_EQ(device_.submit(prepared.stream), rf::core::EStatus::Ok);
     std::vector<std::uint8_t> pixels;
     ASSERT_TRUE(read_pixels(4, 4, pixels));
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    std::vector<std::uint8_t> golden;
-    ASSERT_TRUE(load_golden(k_y_up_path, width, height, golden));
-    expect_within_one(pixels, golden);
+    const int lit = directional_red();
+
+    for (std::uint32_t y = 0; y < 4; ++y)
+    {
+        for (std::uint32_t x = 0; x < 4; ++x)
+        {
+            const float world_y = (static_cast<float>(y) + 0.5f) / 4.0f * 2.0f - 1.0f;
+            const std::size_t offset = (static_cast<std::size_t>(y) * 4u + x) * 4u;
+            // world_yy is 1 and world_ty is 0.5, so the quad covers world y [0, 1].
+            // Pixel centers sit 0.25 away from that edge.
+
+            if (world_y >= 0.0f)
+            {
+                expect_shade(pixels, offset, lit, 0, 0);
+            }
+            else
+            {
+                EXPECT_EQ(pixels[offset], 0);
+                EXPECT_EQ(pixels[offset + 1], 0);
+                EXPECT_EQ(pixels[offset + 2], 0);
+                EXPECT_EQ(pixels[offset + 3], 0);
+            }
+        }
+    }
 }
 
 TEST_F(SpriteGpu, flat_normal_is_darker_than_one_facing_the_light)
 {
-    if (!renderer_is_llvmpipe())
-    {
-        GTEST_SKIP() << "shaded pixels are compared on llvmpipe";
-    }
-
     ColorTarget target;
     ASSERT_TRUE(target.bind(1, 1));
     rf::core::Camera camera{};
@@ -939,11 +943,6 @@ TEST_F(SpriteGpu, flat_normal_is_darker_than_one_facing_the_light)
 
 TEST_F(SpriteGpu, rotated_tangent_faces_the_same_light)
 {
-    if (!renderer_is_llvmpipe())
-    {
-        GTEST_SKIP() << "shaded pixels are compared on llvmpipe";
-    }
-
     ColorTarget target;
     ASSERT_TRUE(target.bind(1, 1));
     rf::core::Camera camera{};
@@ -975,18 +974,11 @@ TEST_F(SpriteGpu, rotated_tangent_faces_the_same_light)
     ASSERT_EQ(device_.submit(prepared.stream), rf::core::EStatus::Ok);
     std::vector<std::uint8_t> pixels;
     ASSERT_TRUE(read_pixels(1, 1, pixels));
-    EXPECT_GE(pixels[0], 254);
-    EXPECT_LE(pixels[1], 1);
-    EXPECT_LE(pixels[2], 1);
+    expect_shade(pixels, 0, directional_red(), 0, 0);
 }
 
 TEST_F(SpriteGpu, zero_one_and_many_lights)
 {
-    if (!renderer_is_llvmpipe())
-    {
-        GTEST_SKIP() << "shaded pixels are compared on llvmpipe";
-    }
-
     ColorTarget target;
     ASSERT_TRUE(target.bind(1, 1));
     rf::core::Camera camera{};
@@ -1008,10 +1000,10 @@ TEST_F(SpriteGpu, zero_one_and_many_lights)
     ASSERT_EQ(device_.submit(prepared.stream), rf::core::EStatus::Ok);
     std::vector<std::uint8_t> pixels;
     ASSERT_TRUE(read_pixels(1, 1, pixels));
-    EXPECT_LE(pixels[0], 1);
-    EXPECT_LE(pixels[1], 1);
-    EXPECT_LE(pixels[2], 1);
-    EXPECT_GE(pixels[3], 254);
+    expect_channel(pixels[0], 0, k_shade_tolerance);
+    expect_channel(pixels[1], 0, k_shade_tolerance);
+    expect_channel(pixels[2], 0, k_shade_tolerance);
+    EXPECT_EQ(pixels[3], 255);
 
     prepared.lights[0] = directional_light(0.5f, 0.0f, 0.0f, 1.0f);
     prepared.lights[1] = directional_light(0.0f, 0.5f, 0.0f, 1.0f);
@@ -1019,21 +1011,12 @@ TEST_F(SpriteGpu, zero_one_and_many_lights)
     ASSERT_EQ(device_.submit(prepared.stream), rf::core::EStatus::Ok);
     ASSERT_TRUE(read_pixels(1, 1, pixels));
     const float lambert = facing_normal().y > 0.0f ? facing_normal().y : 0.0f;
-    EXPECT_LE(pixels[0] > store_channel(0.5f * lambert) ? pixels[0] - store_channel(0.5f * lambert)
-                                                        : store_channel(0.5f * lambert) - pixels[0],
-              1);
-    EXPECT_LE(pixels[1] > store_channel(0.5f * lambert) ? pixels[1] - store_channel(0.5f * lambert)
-                                                        : store_channel(0.5f * lambert) - pixels[1],
-              1);
+    expect_channel(pixels[0], store_channel(0.5f * lambert), k_shade_tolerance);
+    expect_channel(pixels[1], store_channel(0.5f * lambert), k_shade_tolerance);
 }
 
 TEST_F(SpriteGpu, point_and_spot_follow_the_normal)
 {
-    if (!renderer_is_llvmpipe())
-    {
-        GTEST_SKIP() << "shaded pixels are compared on llvmpipe";
-    }
-
     ColorTarget target;
     ASSERT_TRUE(target.bind(4, 4));
     rf::core::Camera camera{};
@@ -1101,11 +1084,6 @@ TEST_F(SpriteGpu, point_and_spot_follow_the_normal)
 
 TEST_F(SpriteGpu, empty_albedo_is_white_and_alpha_blend_keeps_a_clear_source)
 {
-    if (!renderer_is_llvmpipe())
-    {
-        GTEST_SKIP() << "shaded pixels are compared on llvmpipe";
-    }
-
     ColorTarget target;
     ASSERT_TRUE(target.bind(1, 1));
     rf::core::Camera camera{};
@@ -1128,7 +1106,7 @@ TEST_F(SpriteGpu, empty_albedo_is_white_and_alpha_blend_keeps_a_clear_source)
     ASSERT_EQ(device_.submit(prepared.stream), rf::core::EStatus::Ok);
     std::vector<std::uint8_t> pixels;
     ASSERT_TRUE(read_pixels(1, 1, pixels));
-    EXPECT_GE(pixels[0], 254);
+    expect_shade(pixels, 0, directional_red(), 0, 0);
 
     prepared.bind(clear_albedo_, normal_up_, alpha_);
     prepared.stream.light_count = 1;
@@ -1140,9 +1118,9 @@ TEST_F(SpriteGpu, empty_albedo_is_white_and_alpha_blend_keeps_a_clear_source)
     prepared.stream.viewport_height = 1;
     ASSERT_EQ(device_.submit(prepared.stream), rf::core::EStatus::Ok);
     ASSERT_TRUE(read_pixels(1, 1, pixels));
-    EXPECT_LE(pixels[0], 1);
-    EXPECT_GE(pixels[1], 254);
-    EXPECT_GE(pixels[3], 254);
+    EXPECT_EQ(pixels[0], 0);
+    EXPECT_EQ(pixels[1], 255);
+    EXPECT_EQ(pixels[3], 255);
 }
 
 TEST_F(SpriteGpu, missing_normal_and_a_closed_frame_leave_the_target)

@@ -479,6 +479,14 @@ namespace
         write_instance(sprite, sine, cosine, instance);
     }
 
+    void write_unrotated(const SpriteInstance& sprite, GpuSpriteInstance& instance)
+    {
+        // The axis path has already rejected a non-zero rotation. No trig call lives in this loop.
+        const float sine = 0.0f;
+        const float cosine = 1.0f;
+        write_instance(sprite, sine, cosine, instance);
+    }
+
     bool instance_finite(const GpuSpriteInstance& instance)
     {
         const float fields[] = {
@@ -1371,7 +1379,7 @@ namespace
         for (std::uint32_t index = job->begin; index < job->end; ++index)
         {
             const SpriteInstance& sprite = job->sprites[index];
-            write_instance(sprite, job->dest[job->cursor[sprite.material.index]++]);
+            write_unrotated(sprite, job->dest[job->cursor[sprite.material.index]++]);
         }
     }
 
@@ -1405,7 +1413,7 @@ namespace
             for (std::uint32_t index = 0; index < scene.sprite_count; ++index)
             {
                 const SpriteInstance& sprite = scene.sprites[index];
-                write_instance(sprite, dest[cursor[sprite.material.index]++]);
+                write_unrotated(sprite, dest[cursor[sprite.material.index]++]);
             }
 
             return;

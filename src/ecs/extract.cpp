@@ -47,6 +47,19 @@ namespace
 
         return left.entity_generation < right.entity_generation;
     }
+
+    bool identity_ordered(const rf::core::SpriteInstance* sprites, std::uint32_t count)
+    {
+        for (std::uint32_t index = 1; index < count; ++index)
+        {
+            if (sprite_identity_less(sprites[index], sprites[index - 1]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 } // namespace
 
 namespace rf::ecs
@@ -73,7 +86,7 @@ namespace rf::ecs
                 ++written;
             });
 
-        if (written > 1u)
+        if (written > 1u && !identity_ordered(scene.sprites, written))
         {
             std::stable_sort(scene.sprites, scene.sprites + written, sprite_identity_less);
         }

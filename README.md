@@ -48,6 +48,16 @@ CMake always calls `add_subdirectory(third_party/ECSFramework)` and links `Rende
 
 The hook is `tools/githooks/pre-commit`. On staged C++ it runs clang-format and `tools/check_style.py`. It then configures `build` (or `RF_BUILD_DIR`) as Debug if needed, builds the `rf_tests` target, and runs `ctest`. `clang-format` must be on `PATH`. The first configure also sets `core.hooksPath`.
 
+## Performance
+
+`rf_perf` is a separate binary. It is not a test and it does not assert a frame budget. From a Release build:
+
+```sh
+./build/release/rf_perf
+```
+
+It times `extract` and `build_commands` for 100000 sprites and 8 materials, at 1, 4, and 8 threads, after 10 warmup iterations and 50 samples. It prints the host, the median milliseconds, and the `command_hash`. The hash is the same at every thread count or the process exits non-zero.
+
 ## Tests
 
 Core and ECS tests are headless and will assert on the command stream. Backend tests will use an offscreen OpenGL 4.1 context. On Linux that is a GLX pbuffer. Set `LIBGL_ALWAYS_SOFTWARE=1` so Mesa uses llvmpipe. If `DISPLAY` is unset, start Xvfb first. The current tests only check that each library links and reports its name.

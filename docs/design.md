@@ -43,9 +43,9 @@ That result does not depend on:
 - pointer values used as order
 - the clock, `std::chrono`, frame time, or how long a worker ran
 
-Sorts go through `std::stable_sort`. The key already contains a total tie-break, so the order is unique even if a future edit swaps in an unstable sort. Stable sort stays so a missing tie-break cannot become a heisenbug.
+Sorts are stable. The general path is `std::stable_sort`. A stable counting sort may replace it when that order is the same. The key already contains a total tie-break, so equal keys are the only case stability decides. Stable order stays so a missing tie-break cannot become a heisenbug.
 
-Core does not reduce floating-point values across threads. Workers write disjoint, pre-sized slots. The calling thread sorts, batches, and hashes after every worker has joined. Join order is ascending worker index, which is also ascending input range.
+Core does not reduce floating-point values across threads. The calling thread sorts before any instance is written. When `thread_count` is greater than 1, workers then write disjoint, pre-sized slots and are joined in ascending index, which is also ascending sorted-output range. The caller batches and hashes after that fill. `thread_count == 1` fills those slots on the caller and does not spawn.
 
 `command_hash` is that calling-thread hash of the command stream. The test `CommandBuild.one_thread_matches_n_threads` (see `PLAN.md`) builds one scene at 1 thread and at N threads and compares both the hash and the command bytes. A debug counter `BuildStats::ranges_used` must equal `min(thread_count, sprite_count)` when `sprite_count > 0`, and must equal `0` when `sprite_count == 0`, so an implementation that ignores `thread_count` fails. `ranges_used` is not an input to `command_hash`. Hashing it would make the hash depend on `thread_count`, which this contract forbids. The 1-vs-N test compares `ranges_used` on its own.
 
@@ -548,7 +548,7 @@ Sprites are ordered by `SpriteKey::operator<` before batching. That comparison i
 
 On failure `out` is unchanged. On success `out` is the packed key. Two sprites that share a pass, a layer, a pipeline, and a material index still order by entity index, then generation. A smaller entity index is less even when its generation is larger. `Alpha` and `Premultiplied` share pass `1`, so they compare equal when the other fields are equal. `Opaque` (pass `0`) is less than `Alpha` when the other fields are equal.
 
-The draw sequence is a pure function of this order. Equal keys are not expected. `std::stable_sort` still runs on `(hi, lo)`.
+The draw sequence is a pure function of this order. Equal keys are not expected. The sort is stable on `(hi, lo)`.
 
 Draws sort by `SortKey::operator<` only: pass, then layer, then pipeline, then material, then sequence. They do not sort by depth. Opaque and transparent draws use that same key. Within one batch, painter's order is entity index, then entity generation. A depth sort of transparent sprites is not in v1.
 
@@ -567,7 +567,7 @@ yy = scale_y * height * cos(rotation)
 ty = y
 ```
 
-`sin` and `cos` run per sprite. For `thread_count == 1` they run on the caller, while the instances are written in batch order. They are not a cross-thread reduction. The same libm input must produce the same bits on a given platform. The hash contract is per platform and per compiler, not across MSVC and gcc. The 1-vs-N test runs inside one process. `Alpha` and `Premultiplied` share a pass and do not share a pipeline index, so they do not batch together.
+`sin` and `cos` run per sprite, in sorted order. For `thread_count == 1` they run on the caller. For a greater count each worker runs them on its sorted span. They are not a cross-thread reduction. The same libm input must produce the same bits on a given platform. The hash contract is per platform and per compiler, not across MSVC and gcc. The 1-vs-N test runs inside one process. `Alpha` and `Premultiplied` share a pass and do not share a pipeline index, so they do not batch together.
 
 GPU upload stays inside GL 4.1 core, because persistent mapped buffers (`glBufferStorage`, `GL_MAP_PERSISTENT_BIT`) are OpenGL 4.4 and are not part of the macOS 4.1 profile. The backend keeps a ring of instance-buffer ranges, one per frame in flight, and fills the range for the current epoch with `glBufferSubData` or with `glMapBufferRange` using `GL_MAP_INVALIDATE_RANGE_BIT` and `GL_MAP_UNSYNCHRONIZED_BIT`. The range is not reused until the fence for that epoch signals (`glFenceSync`, core since 3.2). Instanced drawing is `glDrawElementsInstanced` (core since 3.1). No bindless textures, no SSBOs, no compute.
 
@@ -884,14 +884,14 @@ Checks, in this order. The first failure returns and leaves `out` unchanged.
 9. A non-finite temporary `clip` element, index `0` through `15`, is `InvalidArgument`.
 10. `sprite_count > instance_capacity` is `OutOfCapacity`.
 11. `sprite_count > 0` and `instances == nullptr` is `InvalidArgument`.
-12. Sort storage cannot be allocated is `OutOfMemory`.
-13. When `thread_count > 1` and `sprite_count > 0`, the instance scratch cannot be allocated is `OutOfMemory`. The workers then fill that scratch and join, still before the sort.
+12. Sort storage cannot be allocated is `OutOfMemory`. The attempt may happen before check 6. A sprite or camera failure still returns that earlier status. `OutOfMemory` is returned only when those checks passed.
+13. When `sprite_count > 0`, the instance scratch cannot be allocated is `OutOfMemory`. This includes `thread_count == 1`.
 14. The batch count is greater than `65536` is `OutOfCapacity`. One draw uses one sequence. Sequences `0` through `65535` fit. `65536` draws fit. `65537` does not.
 15. The batch count is greater than `draw_capacity` is `OutOfCapacity`. Zero draws and `draw_capacity == 0` is success.
 16. The batch count is greater than `0` and `draws == nullptr` is `InvalidArgument`.
-17. Each instance is checked in batch order. On one thread it is evaluated into a temporary. On more than one thread the check reads the worker scratch. A non-finite field is `InvalidArgument`. A product or a `sin` / `cos` result can overflow after the inputs themselves were finite.
+17. Each instance is checked in sorted order, in the scratch slot where it was written. A non-finite field is `InvalidArgument`. A product or a `sin` / `cos` result can overflow after the inputs themselves were finite. `out` is not written on that failure.
 
-Sprites are ordered by `SpriteKey::operator<` with `std::stable_sort` on the caller. Equal keys keep their input order. The sort storage is one temporary block proportional to `sprite_count`, allocated with `malloc` after the checks that do not need it, and freed before return. The function does not allocate the draw or instance arrays and does not retain scene or stream pointers. `std::stable_sort` may allocate a temporary buffer of its own and frees it before return.
+Sprite keys are packed during check 6 when sort storage exists. Sprites are ordered by `SpriteKey::operator<` on the caller. Equal keys keep their input order. When `sprite_count > 1`, every key shares the same pass, layer, and pipeline (the top 32 bits of `hi`), `lo` is already non-decreasing, and every material index is below 256, the order is a stable counting sort on that material index. Every other scene uses `std::stable_sort`. The counting-sort temporary and the key block are kept on the calling thread and reused for a later build of the same or smaller size. They are freed when that thread exits. A larger size allocates a new block. `std::stable_sort` may allocate a temporary of its own and frees it before return. The function does not allocate the draw or instance arrays and does not retain scene or stream pointers.
 
 A batch is a maximal run of equal sprite-key `hi` words after that sort. One `DrawSprites` per run. `pipeline` is `PipelineHandle{pipeline_index, 1}`. `material` is the first sprite's material handle. `first_instance` is the running instance cursor, and the first draw starts at `0`. `instance_count` is the run length. The draw's `SortKey` uses the run's pass, layer, pipeline index, material index, and the sequence, which is that draw's index. Draws are written already ordered by `SortKey::operator<`. Instances use the batching matrix above and are written in that same order. Each stored float, including `uv_rect`, `color`, the clear color, and the clip matrix, stores `-0` as `+0`. `normal_scale` is `+1`. The pads are `+0`. `stats.sprite_count` is the scene sprite count. `stats.batch_count` is the draw count. `stats.clipped_lights` is `0` until lights exist. `draw_count` and `instance_count` are replaced, not incremented. The capacities are not modified. A second build into the same storage with the same scene writes the same bytes and the same hash.
 
@@ -899,9 +899,9 @@ The empty scene for the hash oracle has `sprite_count == 0`, `material_count == 
 
 `thread_count > 1` with sprites:
 
-- `ranges_used` workers start after the keys are packed and before `std::stable_sort`. Span `i` covers input indices `[begin, end)`. Let `base = sprite_count / ranges_used` and `extra = sprite_count % ranges_used`. The first `extra` spans contain `base + 1` sprites and the rest contain `base`. Spans are contiguous from index 0.
-- Worker `i` writes `GpuSpriteInstance` scratch slots for its input indices and nothing else. The scratch is `malloc`'d, one record per sprite, and freed before return. It is not the caller's instance array: the batch slot is not known until the sort, which runs after the joins.
-- The caller then sorts, batches, and copies scratch into `out.instances` in batch order. `thread_count == 1` does not allocate that scratch and still calls `write_instance` on the caller. Both paths use that function, so the stored bits match.
+- The caller packs keys and sorts before any worker starts. Span `i` then covers sorted positions `[begin, end)`. Let `base = sprite_count / ranges_used` and `extra = sprite_count % ranges_used`. The first `extra` spans contain `base + 1` sprites and the rest contain `base`. Spans are contiguous from sorted index 0.
+- Worker `i` writes `GpuSpriteInstance` scratch slots for its sorted positions and nothing else. The scratch has one record per sprite. It is kept on the calling thread and reused, and freed when that thread exits. It is not the caller's instance array.
+- `thread_count == 1` does not spawn. It writes the same scratch on the caller. The caller then copies scratch into `out.instances` in sorted order. Both paths use the same instance function, so the stored bits match.
 - Light tile lists are built on the calling thread in v1. 64 lights against a 1080p grid of 128 px tiles is small next to 100k sprites. Moving that to workers later still writes one private list per tile and merges by tile index.
 - No atomics on the output. No job stealing that would change who writes which slot. A worker runs the same `write_instance` the main thread would have run.
 - The hash runs after the joins, on the caller. Workers do not hash.
@@ -1022,9 +1022,9 @@ rf::core::EStatus extract(::ecs::World& world, rf::core::RenderScene& scene);
 - queries every live `SpriteRenderer` with `world.query<const SpriteRenderer>()`. Inside `ExtractSprites::update` that query is the system's declared read. Outside a system it is the same query
 - copies each `SpriteRenderer` field onto the same field of a `SpriteInstance`, and copies `entity.index` and `entity.generation` into the tie-break. The copy keeps the float bits, including `-0` and non-finite values. `extract` does not validate materials or finiteness
 - writes those values into `scene.sprites` starting at index 0
-- orders that write by `(entity_index, entity_generation)` with `std::stable_sort` on the calling thread
+- orders that write by `(entity_index, entity_generation)` on the calling thread. A prefix that is already in that order is left in place. Any other prefix is ordered with `std::stable_sort`. The bytes are the bytes a stable sort would have written
 - does not read or write `camera` or the material arrays
-- does not allocate the sprite array. `std::stable_sort` may allocate a temporary and frees it before return
+- does not allocate the sprite array. `std::stable_sort` may allocate a temporary when the prefix is not already ordered, and frees it before return
 - returns `OutOfCapacity` when the live count is greater than `sprite_capacity`, and leaves the scene unchanged. Capacity `0` rejects a live count of `1` before a null `sprites` pointer is considered
 - returns `InvalidArgument` when the live count is greater than 0 and `sprites == nullptr`, and leaves the scene unchanged
 - returns `Ok` and sets `sprite_count` to 0 when the query is empty. It does not write sprite elements
@@ -1106,7 +1106,7 @@ Proposed caps, used by those budgets: 256 lights, 16 lights per tile, 4 directio
 - The orthographic clip matrix is column-major, y-up, near `-1`, far `1` (`clip[10] == -1`). A non-zero viewport extent is validated and is not a matrix term. `camera_matrices` returns `EStatus` and writes `CameraMatrices`.
 - `command_hash` is FNV-1a 64 over the canonical stream, on the calling thread. It does not call `World::state_hash()`. `ranges_used` is not part of that hash.
 - `GpuSpriteInstance` is 20 floats (80 bytes). The draw pipeline index is the blend slot: `Opaque` 0, `Alpha` 1, `Premultiplied` 2.
-- `thread_count == 1` fills instances on the caller and does not spawn. A greater count fills a scratch range per worker, then the caller sorts, batches, and hashes. `ranges_used` is `min(thread_count, sprite_count)` when there are sprites.
+- `thread_count == 1` fills instances on the caller and does not spawn. A greater count sorts on the caller, then fills a scratch range per worker. The caller copies that scratch and hashes. `ranges_used` is `min(thread_count, sprite_count)` when there are sprites.
 - ECSFramework pin `a739570b36535030a8b6eadec13f26767a5c1464`, target `ECSFramework::ECSFramework`, via `add_subdirectory`. `Rendering.ECS` always links that alias.
 - `SceneBinding` stays, as a singleton, and is listed in `ExtractSprites`'s `Reads`. `singleton<T>()` returns `const T*`. `SystemContext` has no caller pointer.
 

@@ -75,6 +75,10 @@ if(NOT TARGET ECSFramework::ECSFramework)
 endif()
 target_link_libraries(Rendering.ECS PUBLIC ECSFramework::ECSFramework)
 
+add_executable(rf_perf tools/rf_perf.cpp)
+target_link_libraries(rf_perf PRIVATE Rendering.ECS rf_warnings)
+target_compile_features(rf_perf PRIVATE cxx_std_20)
+
 option(RF_BUILD_TESTS "Build unit tests" ${PROJECT_IS_TOP_LEVEL})
 if(RF_BUILD_TESTS)
     cmake_policy(SET CMP0135 NEW)

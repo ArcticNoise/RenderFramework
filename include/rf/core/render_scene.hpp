@@ -9,12 +9,23 @@ namespace rf::core
     struct Light;
     struct MaterialDesc;
     struct MaterialHandle;
+    struct SpriteBatchKey;
+    struct SpriteColor;
     struct SpriteInstance;
+    struct SpritePosition;
+    struct SpriteRotation;
+    struct SpriteSize;
+    struct SpriteUv;
 
     struct RenderScene
     {
         Camera camera{};
-        SpriteInstance* sprites = nullptr;
+        SpritePosition* positions = nullptr;
+        SpriteSize* sizes = nullptr;
+        SpriteRotation* rotations = nullptr;
+        SpriteUv* uvs = nullptr;
+        SpriteColor* colors = nullptr;
+        SpriteBatchKey* batch_keys = nullptr;
         std::uint32_t sprite_count = 0;
         std::uint32_t sprite_capacity = 0;
         Light* lights = nullptr;

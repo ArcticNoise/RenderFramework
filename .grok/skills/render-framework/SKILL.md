@@ -123,7 +123,22 @@ struct SpriteInstance
 };
 ```
 
-A default sprite is zeroed, including an empty material and tie-break `{0, 0}`. The pivot is the center. `width` and `height` are world units before scale. `rotation` is radians, counterclockwise, y-up. `uv_rect` is `u0, v0, u1, v1`. `color` is a linear RGBA multiplier. `entity_index` and `entity_generation` are the tie-break. The record is trivially copyable and trivially destructible.
+A default sprite is zeroed, including an empty material and tie-break `{0, 0}`. The pivot is the center. `width` and `height` are world units before scale. `rotation` is radians, counterclockwise, y-up. `uv_rect` is `u0, v0, u1, v1`. `color` is a linear RGBA multiplier. `entity_index` and `entity_generation` are the tie-break. The record is trivially copyable and trivially destructible. `fill_sprites` reads this record and `sprite_key` packs it. The scene does not store an array of them.
+
+## Sprite columns
+
+One header per record. None has a default member initializer. Value-initialization zeroes every field. Each record is trivially copyable and trivially destructible. The pivot is the center and is not stored. The pipeline index is not stored.
+
+| Type | Header | Fields |
+| --- | --- | --- |
+| `SpritePosition` | `include/rf/core/sprite_position.hpp` | `float x, y` |
+| `SpriteSize` | `include/rf/core/sprite_size.hpp` | `float scale_x, scale_y, width, height` |
+| `SpriteRotation` | `include/rf/core/sprite_rotation.hpp` | `float angle, cos_angle, sin_angle` |
+| `SpriteUv` | `include/rf/core/sprite_uv.hpp` | `float u0, v0, u1, v1` |
+| `SpriteColor` | `include/rf/core/sprite_color.hpp` | `float r, g, b, a` |
+| `SpriteBatchKey` | `include/rf/core/sprite_batch_key.hpp` | `layer`, `material_index`, `material_generation`, `entity_index`, `entity_generation` as `uint32_t` |
+
+`fill_sprites` and `extract` copy `angle` from `rotation`, including `-0` and non-finite values. `angle == 0`, including `-0`, stores `cos_angle = 1` and `sin_angle = +0` and does not call the math library. A non-finite angle stores both derived fields as the quiet NaN `0x7fc00000` and does not call the math library. Any other angle stores `sincosf` on Linux and `std::sin` / `std::cos` on Windows. `build_commands` multiplies that stored pair.
 
 ## Light type
 
@@ -236,7 +251,12 @@ For center `(0, 0)`, `half_extent_y == 1`, `aspect == 1`, and any non-zero viewp
 struct RenderScene
 {
     Camera camera{};
-    SpriteInstance* sprites = nullptr;
+    SpritePosition* positions = nullptr;
+    SpriteSize* sizes = nullptr;
+    SpriteRotation* rotations = nullptr;
+    SpriteUv* uvs = nullptr;
+    SpriteColor* colors = nullptr;
+    SpriteBatchKey* batch_keys = nullptr;
     std::uint32_t sprite_count = 0;
     std::uint32_t sprite_capacity = 0;
     Light* lights = nullptr;
@@ -256,11 +276,11 @@ EStatus fill_materials(
 EStatus fill_sprites(RenderScene& scene, const SpriteInstance* source, std::uint32_t count);
 ```
 
-The header forward-declares `Light`. The caller owns the arrays. A default scene is a zero camera, null arrays, and zero counts. `camera` is value-initialized. `lights` sits between the sprite span and the material span. `RenderScene` is trivially copyable and trivially destructible. Neither fill function allocates, and neither reads or writes `camera` or `lights`. On failure, the count, the destination prefix, and `handles` are unchanged. The source range and the destination prefix must not overlap.
+The header forward-declares `Light` and the six column records. The caller owns the arrays. A default scene is a zero camera, null arrays, and zero counts. `camera` is value-initialized. The six columns sit before the light span. Each column has `sprite_capacity` elements. `RenderScene` is trivially copyable and trivially destructible. Neither fill function allocates, and neither reads or writes `camera` or `lights`. On failure, the count, the destination prefix, and `handles` are unchanged. The source range and the destination columns must not overlap.
 
 `fill_materials` checks in order: a null `source` when `count > 0` is `InvalidArgument`; any `normal.generation == 0` is `InvalidArgument`; `count > material_capacity` is `OutOfCapacity`; a null `materials` or a null `handles` when `count > 0` is `InvalidArgument`. On success it copies each desc into `materials[i]`, writes `MaterialHandle{i, 1}`, and sets `material_count = count`. An empty albedo is allowed. Count `0` sets `material_count` to `0` and does not read `source` or `handles`.
 
-`fill_sprites` checks in order: `count > sprite_capacity` is `OutOfCapacity` (capacity `0` rejects a count of `1` before a null source is considered); a null `source` or a null `sprites` when `count > 0` is `InvalidArgument`. On success it assigns each sprite into `sprites[i]` and sets `sprite_count = count`. The copy keeps `-0` and does not reject non-finite floats. Count `0` sets `sprite_count` to `0` and does not read or write sprite elements. The write starts at index `0`.
+`fill_sprites` checks in order: `count > sprite_capacity` is `OutOfCapacity` (capacity `0` rejects a count of `1` before a null source is considered); a null `source` when `count > 0` is `InvalidArgument`; then a null `positions`, `sizes`, `rotations`, `uvs`, `colors`, or `batch_keys` when `count > 0` is `InvalidArgument`, in that order. On success it writes each column at index `i` from `source[i]` and sets `sprite_count = count`. Position, size, uv, color, and angle bits are copied, including `-0`. Sine and cosine follow the sprite-column rule. Count `0` sets `sprite_count` to `0` and does not read or write sprite elements. The write starts at index `0`.
 
 ## Sort key
 
@@ -516,10 +536,10 @@ Checks, in order:
 
 1. `thread_count == 0` is `InvalidArgument`.
 2. `sprite_count > sprite_capacity` is `InvalidArgument`.
-3. `sprite_count > 0` and `sprites == nullptr` is `InvalidArgument`.
+3. `sprite_count > 0` and a null column is `InvalidArgument`, in the order `positions`, `sizes`, `rotations`, `uvs`, `colors`, `batch_keys`.
 4. `material_count > material_capacity` is `InvalidArgument`.
 5. `material_count > 0` and `materials == nullptr` is `InvalidArgument`.
-6. For each sprite: a non-finite float (`x`, `y`, `rotation`, `scale_x`, `scale_y`, `width`, `height`, `uv_rect[0..3]`, `color[0..3]`) is `InvalidArgument`; `material.index >= material_count` or `material.generation != 1` is `StaleHandle`; the material blend selects pipeline `0` (`Opaque`), `1` (`Alpha`), or `2` (`Premultiplied`); `sprite_key` then rejects a bad blend or `layer > 255` with `InvalidArgument`; `material.index > 65535` is `OutOfCapacity`. `65535` fits.
+6. For each sprite: a non-finite float (`positions.x`, `positions.y`, `rotations.angle`, `sizes.scale_x`, `sizes.scale_y`, `sizes.width`, `sizes.height`, `uvs` in `u0, v0, u1, v1` order, `colors` in `r, g, b, a` order) is `InvalidArgument`; `batch_keys.material_index >= material_count` or `batch_keys.material_generation != 1` is `StaleHandle`; the material blend selects pipeline `0` (`Opaque`), `1` (`Alpha`), or `2` (`Premultiplied`); `sprite_key` then rejects a bad blend or `layer > 255` with `InvalidArgument`; `batch_keys.material_index > 65535` is `OutOfCapacity`. `65535` fits.
 7. A non-finite camera float (`center_x`, `center_y`, `half_extent_y`, `aspect`, `clear_r`, `clear_g`, `clear_b`, `clear_a`) is `InvalidArgument`.
 8. `camera_matrices` failure returns that status. The matrix is a temporary.
 9. A non-finite temporary `clip` element is `InvalidArgument`.
@@ -530,7 +550,7 @@ Checks, in order:
 14. More than `65536` batches is `OutOfCapacity`. Sequences `0` through `65535` fit.
 15. Batch count greater than `draw_capacity` is `OutOfCapacity`. Zero draws with `draw_capacity == 0` succeeds.
 16. A positive batch count and `draws == nullptr` is `InvalidArgument`.
-17. A non-finite instance field is `InvalidArgument`. The stream is not written on that failure. A direct write checks the matrix products first. The stable-sort path reads the scratch it just evaluated.
+17. A non-finite instance field is `InvalidArgument`. The stream is not written on that failure. A direct write checks the matrix products first. The stable-sort path reads the scratch it just evaluated. The products use the stored `cos_angle` and `sin_angle`. `build_commands` does not call sine or cosine for a sprite.
 18. `light_count > light_capacity` is `InvalidArgument`.
 19. `light_count > 256` is `OutOfCapacity`. The light array is not read.
 20. `light_count > 0` and `lights == nullptr` is `InvalidArgument`.
@@ -539,7 +559,7 @@ Checks, in order:
 
 `thread_count > 1` packs keys on `ranges_used` workers over contiguous input spans. The first `sprite_count % ranges_used` spans are one longer than `sprite_count / ranges_used`. Those workers stay on the calling thread and are reused. `thread_count == 1` does not spawn. The same scene at 1 thread and at N threads writes the same command bytes and the same `command_hash`. The hash runs on the calling thread after the joins.
 
-Sprites are ordered by `SpriteKey::operator<`. Equal keys keep input order. When every key shares a pass, a layer, and a pipeline, `lo` is already non-decreasing, and every material index is below 256, the order is a stable counting sort on the material index. If every rotation compares equal to zero, workers write that order straight into `out.instances` using `cos = 1` and `sin = 0`. The same direct write applies when material indexes stay below 256, pipeline indexes stay below 4, `lo` is non-decreasing, and there are at most 64 `(pass, layer, pipeline)` groups: bins are those groups in key order, then material. A non-zero rotation is checked, then written straight into `out.instances`. Otherwise the caller uses `std::stable_sort` or the counting sort, workers fill scratch in sorted order, and the caller copies it. The key block, the counting-sort temporary, the group counts, and the instance scratch stay on the calling thread and are reused up to the largest size that thread has built. They are freed when the thread exits. The draw and instance arrays are the caller's. A batch is a maximal run of equal sprite-key `hi` words. One draw per run. `pipeline` is `PipelineHandle{pipeline_index, 1}`. `material` is the first sprite's handle. `first_instance` starts at `0`. The sequence is the draw index. Instances use this matrix, then store `-0` as `+0`:
+Sprites are ordered by `SpriteKey::operator<`. Equal keys keep input order. The layer, material index, and entity tie-break come from `batch_keys`. When every key shares a pass, a layer, and a pipeline, `lo` is already non-decreasing, and every material index is below 256, the order is a stable counting sort on the material index. If every `angle` compares equal to zero, workers write that order straight into `out.instances` using the stored `cos_angle = 1` and `sin_angle = 0`. The same direct write applies when material indexes stay below 256, pipeline indexes stay below 4, `lo` is non-decreasing, and there are at most 64 `(pass, layer, pipeline)` groups: bins are those groups in key order, then material. Any other angle multiplies the stored pair and is written straight into `out.instances`. Otherwise the caller uses `std::stable_sort` or the counting sort, workers fill scratch in sorted order, and the caller copies it. The key block, the counting-sort temporary, the group counts, and the instance scratch stay on the calling thread and are reused up to the largest size that thread has built. They are freed when the thread exits. The draw and instance arrays are the caller's. A batch is a maximal run of equal sprite-key `hi` words. One draw per run. `pipeline` is `PipelineHandle{pipeline_index, 1}`. `material` is the first sprite's handle. `first_instance` starts at `0`. The sequence is the draw index. Instances use this matrix, then store `-0` as `+0`. `cos(rotation)` and `sin(rotation)` are the stored pair:
 
 ```
 xx = scale_x * width * cos(rotation)
@@ -685,9 +705,9 @@ The header includes the two component headers and forward-declares `SystemContex
 rf::core::EStatus extract(::ecs::World& world, rf::core::RenderScene& scene);
 ```
 
-The header forward-declares `ecs::World` and `RenderScene`. It does not include `<ecs/...>`. `extract` queries every live `SpriteRenderer` with `world.query<const SpriteRenderer>()`. Inside `ExtractSprites::update` that query is the system's declared read. It copies each component field onto the same `SpriteInstance` field and copies `entity.index` then `entity.generation` into the tie-break. The copy keeps float bits, including `-0` and non-finite values. It does not validate materials or finiteness. It writes `scene.sprites` from index 0 and orders that prefix by `(entity_index, entity_generation)` on the calling thread. A prefix that is already in that order stays. Any other prefix uses `std::stable_sort`. It does not read or write `camera` or the material arrays, and it does not allocate the sprite array. `std::stable_sort` may allocate a temporary when it runs, and frees it before return.
+The header forward-declares `ecs::World` and `RenderScene`. It does not include `<ecs/...>`. `extract` queries every live `SpriteRenderer` with `world.query<const SpriteRenderer>()`. Inside `ExtractSprites::update` that query is the system's declared read. It writes the columns `fill_sprites` would write, including the entity tie-break, and does not build a `SpriteInstance`. Position, size, uv, color, and angle bits are kept, including `-0` and non-finite values. Sine and cosine follow the sprite-column rule. It does not validate materials or finiteness. It writes from index 0 on the calling thread, in query order, including the angle bits. When the live count is greater than 1 and `std::thread::hardware_concurrency` is greater than 1, workers then write the sine and cosine for disjoint spans. A reported count of 0 is one thread. Otherwise the caller writes that pair. The pair matches the sprite-column rule. It then orders that prefix by `(entity_index, entity_generation)`. A prefix that is already in that order stays. Any other prefix is permuted to the stable-sort order before the sine and cosine are written, so the pair is not permuted separately. It does not read or write `camera` or the material arrays, and it does not allocate the columns. A permute temporary may allocate, and it is freed before return.
 
-Checks, in order: a live count greater than `sprite_capacity` is `OutOfCapacity` (capacity `0` rejects a count of `1` before a null `sprites` pointer is considered); a live count greater than 0 and `sprites == nullptr` is `InvalidArgument`. On failure the scene is unchanged. An empty query returns `Ok`, sets `sprite_count` to 0, and does not write sprite elements. Success sets `sprite_count` to the live count. Elements at indexes greater than or equal to that count are left unchanged. A caller may call `extract` without `update`. The scene argument is the one that is filled. `command_hash` is not `World::state_hash()`.
+Checks, in order: a live count greater than `sprite_capacity` is `OutOfCapacity` (capacity `0` rejects a count of `1` before a null column is considered); a live count greater than 0 and a null column, in the `fill_sprites` order, is `InvalidArgument`. On failure the scene is unchanged. An empty query returns `Ok`, sets `sprite_count` to 0, and does not write sprite elements. Success sets `sprite_count` to the live count. Elements at indexes greater than or equal to that count are left unchanged. A caller may call `extract` without `update`. The scene argument is the one that is filled. `command_hash` is not `World::state_hash()`.
 
 ## Platform
 

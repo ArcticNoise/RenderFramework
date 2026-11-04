@@ -194,19 +194,65 @@ namespace
         return entity;
     }
 
+    struct Columns
+    {
+        std::vector<rf::core::SpritePosition> positions;
+        std::vector<rf::core::SpriteSize> sizes;
+        std::vector<rf::core::SpriteRotation> rotations;
+        std::vector<rf::core::SpriteUv> uvs;
+        std::vector<rf::core::SpriteColor> colors;
+        std::vector<rf::core::SpriteBatchKey> keys;
+
+        void bind(rf::core::RenderScene& scene,
+                  std::uint32_t capacity,
+                  std::vector<rf::core::MaterialDesc>& materials)
+        {
+            positions.assign(capacity, {});
+            sizes.assign(capacity, {});
+            rotations.assign(capacity, {});
+            uvs.assign(capacity, {});
+            colors.assign(capacity, {});
+            keys.assign(capacity, {});
+            scene.positions = capacity == 0 ? nullptr : positions.data();
+            scene.sizes = capacity == 0 ? nullptr : sizes.data();
+            scene.rotations = capacity == 0 ? nullptr : rotations.data();
+            scene.uvs = capacity == 0 ? nullptr : uvs.data();
+            scene.colors = capacity == 0 ? nullptr : colors.data();
+            scene.batch_keys = capacity == 0 ? nullptr : keys.data();
+            scene.sprite_capacity = capacity;
+            scene.sprite_count = 0;
+            scene.camera = empty_camera();
+            scene.materials = materials.empty() ? nullptr : materials.data();
+            scene.material_count = static_cast<std::uint32_t>(materials.size());
+            scene.material_capacity = scene.material_count;
+        }
+    };
+
     void bind_storage(rf::core::RenderScene& scene,
-                      std::vector<rf::core::SpriteInstance>& sprites,
+                      Columns& columns,
                       std::uint32_t capacity,
                       std::vector<rf::core::MaterialDesc>& materials)
     {
-        sprites.assign(capacity, {});
-        scene.sprites = sprites.empty() ? nullptr : sprites.data();
-        scene.sprite_capacity = capacity;
-        scene.sprite_count = 0;
-        scene.camera = empty_camera();
-        scene.materials = materials.empty() ? nullptr : materials.data();
-        scene.material_count = static_cast<std::uint32_t>(materials.size());
-        scene.material_capacity = scene.material_count;
+        columns.bind(scene, capacity, materials);
+    }
+
+    void attach_filled(rf::core::RenderScene& scene,
+                       Columns& columns,
+                       const std::vector<rf::core::SpriteInstance>& sprites,
+                       std::vector<rf::core::MaterialDesc>& materials,
+                       const rf::core::Camera& camera)
+    {
+        columns.bind(scene, static_cast<std::uint32_t>(sprites.size()), materials);
+
+        if (!sprites.empty())
+        {
+            EXPECT_EQ(rf::core::fill_sprites(scene,
+                                             sprites.data(),
+                                             static_cast<std::uint32_t>(sprites.size())),
+                      rf::core::EStatus::Ok);
+        }
+
+        scene.camera = camera;
     }
 
     std::uint64_t command_hash_of(const rf::core::RenderScene& scene)
@@ -240,15 +286,42 @@ namespace
         }
 
         bool same = true;
+        Columns hand_columns;
+        rf::core::RenderScene hand{};
+        std::vector<rf::core::MaterialDesc> materials;
+        hand_columns.bind(hand, static_cast<std::uint32_t>(expected.size()), materials);
 
-        for (std::uint32_t i = 0; i < scene.sprite_count; ++i)
+        if (!expected.empty())
         {
-            if (std::memcmp(&scene.sprites[i], &expected[i], sizeof(expected[i])) != 0)
+            if (rf::core::fill_sprites(hand,
+                                       expected.data(),
+                                       static_cast<std::uint32_t>(expected.size())) !=
+                rf::core::EStatus::Ok)
             {
-                same = false;
-                EXPECT_EQ(std::memcmp(&scene.sprites[i], &expected[i], sizeof(expected[i])), 0)
-                    << i;
+                return false;
             }
+        }
+
+        const auto count = static_cast<std::uint32_t>(expected.size());
+        const auto mismatch = [&](const void* left, const void* right, std::size_t bytes)
+        {
+            if (count == 0)
+            {
+                return false;
+            }
+
+            return std::memcmp(left, right, bytes) != 0;
+        };
+
+        if (mismatch(scene.positions, hand.positions, count * sizeof(rf::core::SpritePosition)) ||
+            mismatch(scene.sizes, hand.sizes, count * sizeof(rf::core::SpriteSize)) ||
+            mismatch(scene.rotations, hand.rotations, count * sizeof(rf::core::SpriteRotation)) ||
+            mismatch(scene.uvs, hand.uvs, count * sizeof(rf::core::SpriteUv)) ||
+            mismatch(scene.colors, hand.colors, count * sizeof(rf::core::SpriteColor)) ||
+            mismatch(scene.batch_keys, hand.batch_keys, count * sizeof(rf::core::SpriteBatchKey)))
+        {
+            same = false;
+            EXPECT_TRUE(false);
         }
 
         return same;
@@ -285,7 +358,7 @@ TEST(ExtractSprites, empty_world_matches_empty_scene_hash)
     ASSERT_EQ(world.build(), ecs::EStatus::Ok);
 
     std::vector<rf::core::MaterialDesc> materials;
-    std::vector<rf::core::SpriteInstance> storage;
+    Columns storage;
     rf::core::RenderScene scene{};
     bind_storage(scene, storage, 0, materials);
     ASSERT_EQ(world.set_singleton(rf::ecs::SceneBinding{&scene}), ecs::EStatus::Ok);
@@ -311,18 +384,19 @@ TEST(ExtractSprites, empty_query_writes_zero_sprites)
     ASSERT_EQ(world.add<ExtractTag>(tagged, ExtractTag{4}), ecs::EStatus::Ok);
 
     std::vector<rf::core::MaterialDesc> materials{material(rf::core::EBlendMode::Opaque)};
-    std::vector<rf::core::SpriteInstance> storage;
+    Columns storage;
     rf::core::RenderScene scene{};
     bind_storage(scene, storage, 4, materials);
     scene.sprite_count = 7;
-    storage[0].x = 42.0f;
-    storage[0].entity_index = 77;
+    storage.positions[0].x = 42.0f;
+    storage.keys[0].entity_index = 77;
     ASSERT_EQ(world.set_singleton(rf::ecs::SceneBinding{&scene}), ecs::EStatus::Ok);
 
     ASSERT_EQ(world.update(0.5f), ecs::EStatus::Ok);
     EXPECT_EQ(scene.sprite_count, 0u);
-    EXPECT_EQ(std::bit_cast<std::uint32_t>(storage[0].x), std::bit_cast<std::uint32_t>(42.0f));
-    EXPECT_EQ(storage[0].entity_index, 77u);
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(storage.positions[0].x),
+              std::bit_cast<std::uint32_t>(42.0f));
+    EXPECT_EQ(storage.keys[0].entity_index, 77u);
     EXPECT_EQ(scene.material_count, 1u);
     EXPECT_EQ(command_hash_of(scene), empty_scene_hash());
     EXPECT_EQ(rf::ecs::extract(world, scene), rf::core::EStatus::Ok);
@@ -340,7 +414,7 @@ TEST(ExtractSprites, one_entity_matches_hand_scene)
     EXPECT_EQ(entity.generation, 0u);
 
     std::vector<rf::core::MaterialDesc> materials{material(rf::core::EBlendMode::Opaque)};
-    std::vector<rf::core::SpriteInstance> storage;
+    Columns storage;
     rf::core::RenderScene scene{};
     bind_storage(scene, storage, 1, materials);
     scene.camera.clear_r = 0.1f;
@@ -349,20 +423,14 @@ TEST(ExtractSprites, one_entity_matches_hand_scene)
 
     const std::vector<rf::core::SpriteInstance> expected = hand_scene({sprite}, {entity});
     ASSERT_TRUE(expect_sprites(scene, expected));
-    EXPECT_EQ(std::bit_cast<std::uint32_t>(scene.sprites[0].x),
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(scene.positions[0].x),
               std::bit_cast<std::uint32_t>(-0.0f));
     EXPECT_EQ(std::bit_cast<std::uint32_t>(scene.camera.clear_r),
               std::bit_cast<std::uint32_t>(0.1f));
 
     rf::core::RenderScene hand{};
-    std::vector<rf::core::SpriteInstance> hand_sprites = expected;
-    hand.sprites = hand_sprites.data();
-    hand.sprite_count = 1;
-    hand.sprite_capacity = 1;
-    hand.camera = scene.camera;
-    hand.materials = materials.data();
-    hand.material_count = 1;
-    hand.material_capacity = 1;
+    Columns hand_columns;
+    attach_filled(hand, hand_columns, expected, materials, scene.camera);
     EXPECT_EQ(command_hash_of(scene), command_hash_of(hand));
     EXPECT_NE(command_hash_of(scene), empty_scene_hash());
 }
@@ -398,7 +466,7 @@ TEST(ExtractSprites, many_entities_sort_by_identity)
 
     std::vector<rf::core::MaterialDesc> materials{material(rf::core::EBlendMode::Opaque),
                                                   material(rf::core::EBlendMode::Alpha)};
-    std::vector<rf::core::SpriteInstance> storage;
+    Columns storage;
     rf::core::RenderScene scene{};
     bind_storage(scene, storage, 3, materials);
     ASSERT_EQ(world.set_singleton(rf::ecs::SceneBinding{&scene}), ecs::EStatus::Ok);
@@ -407,21 +475,15 @@ TEST(ExtractSprites, many_entities_sort_by_identity)
     const std::vector<rf::core::SpriteInstance> expected =
         hand_scene({second_sprite, first_sprite, third_sprite}, {second, first, third});
     ASSERT_TRUE(expect_sprites(scene, expected));
-    EXPECT_EQ(scene.sprites[0].entity_index, first.index);
-    EXPECT_EQ(scene.sprites[1].entity_index, second.index);
-    EXPECT_EQ(scene.sprites[2].entity_index, third.index);
-    EXPECT_LT(scene.sprites[0].entity_index, scene.sprites[1].entity_index);
-    EXPECT_LT(scene.sprites[1].entity_index, scene.sprites[2].entity_index);
+    EXPECT_EQ(scene.batch_keys[0].entity_index, first.index);
+    EXPECT_EQ(scene.batch_keys[1].entity_index, second.index);
+    EXPECT_EQ(scene.batch_keys[2].entity_index, third.index);
+    EXPECT_LT(scene.batch_keys[0].entity_index, scene.batch_keys[1].entity_index);
+    EXPECT_LT(scene.batch_keys[1].entity_index, scene.batch_keys[2].entity_index);
 
     rf::core::RenderScene hand{};
-    std::vector<rf::core::SpriteInstance> hand_sprites = expected;
-    hand.sprites = hand_sprites.data();
-    hand.sprite_count = static_cast<std::uint32_t>(hand_sprites.size());
-    hand.sprite_capacity = hand.sprite_count;
-    hand.camera = scene.camera;
-    hand.materials = materials.data();
-    hand.material_count = 2;
-    hand.material_capacity = 2;
+    Columns hand_columns;
+    attach_filled(hand, hand_columns, expected, materials, scene.camera);
     EXPECT_EQ(command_hash_of(scene), command_hash_of(hand));
     EXPECT_NE(command_hash_of(scene), empty_scene_hash());
 }
@@ -434,10 +496,10 @@ TEST(ExtractSprites, missing_singleton_leaves_scene_empty)
     ASSERT_FALSE(add_sprite(world, make_sprite(1.0f, 1, 0)).is_null());
 
     std::vector<rf::core::MaterialDesc> materials{material(rf::core::EBlendMode::Opaque)};
-    std::vector<rf::core::SpriteInstance> storage;
+    Columns storage;
     rf::core::RenderScene scene{};
     bind_storage(scene, storage, 2, materials);
-    storage[0].x = 42.0f;
+    storage.positions[0].x = 42.0f;
 
     ASSERT_EQ(world.update(0.016f), ecs::EStatus::Ok);
     EXPECT_EQ(world.last_status(), ecs::EStatus::Ok);
@@ -445,7 +507,8 @@ TEST(ExtractSprites, missing_singleton_leaves_scene_empty)
     EXPECT_FALSE(world.has_singleton<rf::ecs::SceneBinding>());
     EXPECT_EQ(world.singleton<rf::ecs::SceneBinding>(), nullptr);
     EXPECT_EQ(scene.sprite_count, 0u);
-    EXPECT_EQ(std::bit_cast<std::uint32_t>(storage[0].x), std::bit_cast<std::uint32_t>(42.0f));
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(storage.positions[0].x),
+              std::bit_cast<std::uint32_t>(42.0f));
 }
 
 TEST(ExtractSprites, null_scene_pointer_writes_nothing)
@@ -456,17 +519,18 @@ TEST(ExtractSprites, null_scene_pointer_writes_nothing)
     ASSERT_FALSE(add_sprite(world, make_sprite(1.0f, 1, 0)).is_null());
     ASSERT_EQ(world.set_singleton(rf::ecs::SceneBinding{}), ecs::EStatus::Ok);
 
-    std::vector<rf::core::SpriteInstance> storage(1);
+    Columns storage;
     rf::core::RenderScene scene{};
-    scene.sprites = storage.data();
-    scene.sprite_capacity = 1;
+    std::vector<rf::core::MaterialDesc> none;
+    storage.bind(scene, 1, none);
     scene.sprite_count = 5;
-    storage[0].x = 42.0f;
+    storage.positions[0].x = 42.0f;
 
     ASSERT_EQ(world.update(0.016f), ecs::EStatus::Ok);
     EXPECT_EQ(world.last_status(), ecs::EStatus::Ok);
     EXPECT_EQ(scene.sprite_count, 5u);
-    EXPECT_EQ(std::bit_cast<std::uint32_t>(storage[0].x), std::bit_cast<std::uint32_t>(42.0f));
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(storage.positions[0].x),
+              std::bit_cast<std::uint32_t>(42.0f));
 }
 
 TEST(ExtractSprites, extract_fills_the_scene_it_is_given)
@@ -479,12 +543,12 @@ TEST(ExtractSprites, extract_fills_the_scene_it_is_given)
     const ecs::Entity entity = add_sprite(world, sprite);
     std::vector<rf::core::MaterialDesc> materials{material(rf::core::EBlendMode::Premultiplied)};
 
-    std::vector<rf::core::SpriteInstance> bound_storage;
+    Columns bound_storage;
     rf::core::RenderScene bound{};
     bind_storage(bound, bound_storage, 1, materials);
     ASSERT_EQ(world.set_singleton(rf::ecs::SceneBinding{&bound}), ecs::EStatus::Ok);
 
-    std::vector<rf::core::SpriteInstance> direct_storage;
+    Columns direct_storage;
     rf::core::RenderScene direct{};
     bind_storage(direct, direct_storage, 1, materials);
     ASSERT_EQ(rf::ecs::extract(world, direct), rf::core::EStatus::Ok);
@@ -512,12 +576,12 @@ TEST(ExtractSprites, destroyed_entity_does_not_appear)
     EXPECT_TRUE(world.alive(live));
 
     std::vector<rf::core::MaterialDesc> materials{material(rf::core::EBlendMode::Opaque)};
-    std::vector<rf::core::SpriteInstance> storage;
+    Columns storage;
     rf::core::RenderScene scene{};
     bind_storage(scene, storage, 2, materials);
     ASSERT_EQ(rf::ecs::extract(world, scene), rf::core::EStatus::Ok);
     ASSERT_TRUE(expect_sprites(scene, hand_scene({live_sprite}, {live})));
-    EXPECT_NE(scene.sprites[0].entity_index, stale.index);
+    EXPECT_NE(scene.batch_keys[0].entity_index, stale.index);
 }
 
 TEST(ExtractSprites, recycled_index_uses_new_generation)
@@ -540,7 +604,7 @@ TEST(ExtractSprites, recycled_index_uses_new_generation)
     EXPECT_TRUE(world.alive(recycled));
 
     std::vector<rf::core::MaterialDesc> materials{material(rf::core::EBlendMode::Opaque)};
-    std::vector<rf::core::SpriteInstance> storage;
+    Columns storage;
     rf::core::RenderScene scene{};
     bind_storage(scene, storage, 2, materials);
     ASSERT_EQ(world.set_singleton(rf::ecs::SceneBinding{&scene}), ecs::EStatus::Ok);
@@ -549,20 +613,14 @@ TEST(ExtractSprites, recycled_index_uses_new_generation)
     const std::vector<rf::core::SpriteInstance> expected =
         hand_scene({recycled_sprite, other_sprite}, {recycled, other});
     ASSERT_TRUE(expect_sprites(scene, expected));
-    EXPECT_EQ(scene.sprites[0].entity_index, recycled.index);
-    EXPECT_EQ(scene.sprites[0].entity_generation, recycled.generation);
-    EXPECT_EQ(scene.sprites[1].entity_index, other.index);
-    EXPECT_EQ(scene.sprites[1].entity_generation, 0u);
+    EXPECT_EQ(scene.batch_keys[0].entity_index, recycled.index);
+    EXPECT_EQ(scene.batch_keys[0].entity_generation, recycled.generation);
+    EXPECT_EQ(scene.batch_keys[1].entity_index, other.index);
+    EXPECT_EQ(scene.batch_keys[1].entity_generation, 0u);
 
     rf::core::RenderScene hand{};
-    std::vector<rf::core::SpriteInstance> hand_sprites = expected;
-    hand.sprites = hand_sprites.data();
-    hand.sprite_count = static_cast<std::uint32_t>(hand_sprites.size());
-    hand.sprite_capacity = hand.sprite_count;
-    hand.camera = scene.camera;
-    hand.materials = materials.data();
-    hand.material_count = 1;
-    hand.material_capacity = 1;
+    Columns hand_columns;
+    attach_filled(hand, hand_columns, expected, materials, scene.camera);
     EXPECT_EQ(command_hash_of(scene), command_hash_of(hand));
     EXPECT_NE(command_hash_of(scene), empty_scene_hash());
 }
@@ -601,7 +659,7 @@ TEST(ExtractSprites, state_hash_matches_across_thread_counts)
     };
 
     std::vector<rf::core::MaterialDesc> materials{material(rf::core::EBlendMode::Opaque)};
-    std::vector<rf::core::SpriteInstance> storage;
+    Columns storage;
     rf::core::RenderScene scene{};
     bind_storage(scene, storage, 4, materials);
 
@@ -622,7 +680,7 @@ TEST(ExtractSprites, capacity_zero_full_and_overflow)
     ASSERT_EQ(world.build(), ecs::EStatus::Ok);
 
     rf::core::RenderScene empty{};
-    empty.sprites = nullptr;
+    empty.positions = nullptr;
     empty.sprite_capacity = 0;
     empty.sprite_count = 9;
     ASSERT_EQ(rf::ecs::extract(world, empty), rf::core::EStatus::Ok);
@@ -632,47 +690,46 @@ TEST(ExtractSprites, capacity_zero_full_and_overflow)
     empty.sprite_count = 9;
     EXPECT_EQ(rf::ecs::extract(world, empty), rf::core::EStatus::OutOfCapacity);
     EXPECT_EQ(empty.sprite_count, 9u);
-    EXPECT_EQ(empty.sprites, nullptr);
+    EXPECT_EQ(empty.positions, nullptr);
 
-    std::vector<rf::core::SpriteInstance> one(1);
+    Columns one;
     rf::core::RenderScene full{};
-    full.sprites = one.data();
-    full.sprite_capacity = 1;
+    std::vector<rf::core::MaterialDesc> none;
+    one.bind(full, 1, none);
     full.sprite_count = 9;
-    one[0].x = 42.0f;
+    one.positions[0].x = 42.0f;
     ASSERT_EQ(rf::ecs::extract(world, full), rf::core::EStatus::Ok);
     EXPECT_EQ(full.sprite_count, 1u);
-    EXPECT_EQ(full.sprites[0].entity_generation, 0u);
+    EXPECT_EQ(full.batch_keys[0].entity_generation, 0u);
 
     ASSERT_FALSE(add_sprite(world, make_sprite(2.0f, 2, 0)).is_null());
     ASSERT_FALSE(add_sprite(world, make_sprite(3.0f, 3, 0)).is_null());
-    std::vector<rf::core::SpriteInstance> three(3);
+    Columns three;
     rf::core::RenderScene exact{};
-    exact.sprites = three.data();
-    exact.sprite_capacity = 3;
+    three.bind(exact, 3, none);
     exact.sprite_count = 1;
     ASSERT_EQ(rf::ecs::extract(world, exact), rf::core::EStatus::Ok);
     EXPECT_EQ(exact.sprite_count, 3u);
 
-    std::vector<rf::core::SpriteInstance> two(2);
+    Columns two;
     rf::core::RenderScene overflow{};
-    overflow.sprites = two.data();
-    overflow.sprite_capacity = 2;
+    two.bind(overflow, 2, none);
     overflow.sprite_count = 11;
-    two[0].x = 42.0f;
-    two[0].entity_index = 77;
+    two.positions[0].x = 42.0f;
+    two.keys[0].entity_index = 77;
     EXPECT_EQ(rf::ecs::extract(world, overflow), rf::core::EStatus::OutOfCapacity);
     EXPECT_EQ(overflow.sprite_count, 11u);
-    EXPECT_EQ(std::bit_cast<std::uint32_t>(two[0].x), std::bit_cast<std::uint32_t>(42.0f));
-    EXPECT_EQ(two[0].entity_index, 77u);
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(two.positions[0].x),
+              std::bit_cast<std::uint32_t>(42.0f));
+    EXPECT_EQ(two.keys[0].entity_index, 77u);
 
     rf::core::RenderScene missing{};
-    missing.sprites = nullptr;
+    missing.positions = nullptr;
     missing.sprite_capacity = 4;
     missing.sprite_count = 11;
     EXPECT_EQ(rf::ecs::extract(world, missing), rf::core::EStatus::InvalidArgument);
     EXPECT_EQ(missing.sprite_count, 11u);
-    EXPECT_EQ(missing.sprites, nullptr);
+    EXPECT_EQ(missing.positions, nullptr);
 }
 
 TEST(ExtractSprites, late_sees_update_phase_write)
@@ -684,7 +741,7 @@ TEST(ExtractSprites, late_sees_update_phase_write)
     const rf::ecs::SpriteRenderer sprite = make_sprite(1.0f, 1, 0);
     const ecs::Entity entity = add_sprite(world, sprite);
     std::vector<rf::core::MaterialDesc> materials{material(rf::core::EBlendMode::Opaque)};
-    std::vector<rf::core::SpriteInstance> storage;
+    Columns storage;
     rf::core::RenderScene scene{};
     bind_storage(scene, storage, 1, materials);
     ASSERT_EQ(world.set_singleton(rf::ecs::SceneBinding{&scene}), ecs::EStatus::Ok);
@@ -704,10 +761,10 @@ TEST(ExtractSprites, copies_non_finite_bits)
     rf::ecs::SpriteRenderer sprite = make_sprite(1.0f, 1, 0);
     sprite.y = std::numeric_limits<float>::quiet_NaN();
     const ecs::Entity entity = add_sprite(world, sprite);
-    std::vector<rf::core::SpriteInstance> storage(1);
+    Columns storage;
     rf::core::RenderScene scene{};
-    scene.sprites = storage.data();
-    scene.sprite_capacity = 1;
+    std::vector<rf::core::MaterialDesc> none;
+    storage.bind(scene, 1, none);
     ASSERT_EQ(rf::ecs::extract(world, scene), rf::core::EStatus::Ok);
     ASSERT_TRUE(expect_sprites(scene, hand_scene({sprite}, {entity})));
 

@@ -130,15 +130,40 @@ namespace
         rf::core::RenderScene scene{};
         std::vector<rf::core::MaterialDesc> materials;
         std::vector<rf::core::SpriteInstance> sprites;
+        std::vector<rf::core::SpritePosition> positions;
+        std::vector<rf::core::SpriteSize> sizes;
+        std::vector<rf::core::SpriteRotation> rotations;
+        std::vector<rf::core::SpriteUv> uvs;
+        std::vector<rf::core::SpriteColor> colors;
+        std::vector<rf::core::SpriteBatchKey> batch_keys;
 
         void bind()
         {
+            const auto count = static_cast<std::uint32_t>(sprites.size());
+            positions.resize(count);
+            sizes.resize(count);
+            rotations.resize(count);
+            uvs.resize(count);
+            colors.resize(count);
+            batch_keys.resize(count);
             scene.materials = materials.empty() ? nullptr : materials.data();
             scene.material_count = static_cast<std::uint32_t>(materials.size());
             scene.material_capacity = scene.material_count;
-            scene.sprites = sprites.empty() ? nullptr : sprites.data();
-            scene.sprite_count = static_cast<std::uint32_t>(sprites.size());
-            scene.sprite_capacity = scene.sprite_count;
+            scene.positions = count == 0 ? nullptr : positions.data();
+            scene.sizes = count == 0 ? nullptr : sizes.data();
+            scene.rotations = count == 0 ? nullptr : rotations.data();
+            scene.uvs = count == 0 ? nullptr : uvs.data();
+            scene.colors = count == 0 ? nullptr : colors.data();
+            scene.batch_keys = count == 0 ? nullptr : batch_keys.data();
+            scene.sprite_capacity = count;
+            scene.sprite_count = 0;
+
+            if (count > 0)
+            {
+                const rf::core::EStatus status =
+                    rf::core::fill_sprites(scene, sprites.data(), count);
+                EXPECT_EQ(status, rf::core::EStatus::Ok);
+            }
         }
     };
 
@@ -620,6 +645,7 @@ TEST(CommandBuild, non_finite_sprite_float_is_invalid_argument)
         for (const float value : bad)
         {
             *field = value;
+            scene.bind();
             expect_failure(rf::core::EStatus::InvalidArgument, scene.scene, storage);
         }
 
@@ -974,14 +1000,14 @@ TEST(CommandBuild, rejected_scenes_follow_check_order)
     scene.sprites.push_back(sprite_at(0, 1, 1.0f));
     scene.scene.sprite_count = 1;
     scene.scene.sprite_capacity = 0;
-    scene.scene.sprites = nullptr;
+    scene.scene.positions = nullptr;
     StreamBuf storage(1, 1);
     expect_failure(rf::core::EStatus::InvalidArgument, scene.scene, storage);
 
     scene.scene.camera = empty_camera();
     scene.bind();
     scene.scene.sprite_capacity = 1;
-    scene.scene.sprites = nullptr;
+    scene.scene.positions = nullptr;
     expect_failure(rf::core::EStatus::InvalidArgument, scene.scene, storage);
 
     scene.bind();

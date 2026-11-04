@@ -24,7 +24,13 @@
 #include <rf/core/material_desc.hpp>
 #include <rf/core/pipeline_desc.hpp>
 #include <rf/core/render_scene.hpp>
+#include <rf/core/sprite_batch_key.hpp>
+#include <rf/core/sprite_color.hpp>
 #include <rf/core/sprite_instance.hpp>
+#include <rf/core/sprite_position.hpp>
+#include <rf/core/sprite_rotation.hpp>
+#include <rf/core/sprite_size.hpp>
+#include <rf/core/sprite_uv.hpp>
 #include <rf/core/texture_desc.hpp>
 #include <rf/core/texture_upload.hpp>
 #include <rf/gl/gl_device.hpp>
@@ -1365,14 +1371,25 @@ TEST_F(SpriteGpu, tiled_shade_matches_the_unculled_reference)
     rf::core::LightTile tiles[1] = {};
     rf::core::DrawSpritesCommand draws[1] = {};
     rf::core::GpuSpriteInstance instances[1] = {};
+    rf::core::SpritePosition positions[1]{};
+    rf::core::SpriteSize sizes[1]{};
+    rf::core::SpriteRotation rotations[1]{};
+    rf::core::SpriteUv uvs[1]{};
+    rf::core::SpriteColor colors[1]{};
+    rf::core::SpriteBatchKey keys[1]{};
     rf::core::RenderScene scene{};
     scene.camera.half_extent_y = 1.0f;
     scene.camera.aspect = 1.0f;
     scene.camera.viewport_width = k_size;
     scene.camera.viewport_height = k_size;
-    scene.sprites = &sprite;
-    scene.sprite_count = 1;
+    scene.positions = positions;
+    scene.sizes = sizes;
+    scene.rotations = rotations;
+    scene.uvs = uvs;
+    scene.colors = colors;
+    scene.batch_keys = keys;
     scene.sprite_capacity = 1;
+    ASSERT_EQ(rf::core::fill_sprites(scene, &sprite, 1), rf::core::EStatus::Ok);
     scene.materials = &material;
     scene.material_count = 1;
     scene.material_capacity = 1;

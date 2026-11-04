@@ -29,8 +29,14 @@
 #include <rf/core/pipeline_handle.hpp>
 #include <rf/core/render_scene.hpp>
 #include <rf/core/sort_key.hpp>
+#include <rf/core/sprite_batch_key.hpp>
+#include <rf/core/sprite_color.hpp>
 #include <rf/core/sprite_instance.hpp>
 #include <rf/core/sprite_key.hpp>
+#include <rf/core/sprite_position.hpp>
+#include <rf/core/sprite_rotation.hpp>
+#include <rf/core/sprite_size.hpp>
+#include <rf/core/sprite_uv.hpp>
 #include <rf/core/texture_desc.hpp>
 #include <rf/core/texture_handle.hpp>
 #include <rf/core/texture_upload.hpp>

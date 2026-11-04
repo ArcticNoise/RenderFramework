@@ -327,7 +327,12 @@ TEST(RenderScene, default_camera_is_zero)
     EXPECT_EQ(scene.camera.clear_g, 0.0f);
     EXPECT_EQ(scene.camera.clear_b, 0.0f);
     EXPECT_EQ(scene.camera.clear_a, 0.0f);
-    EXPECT_EQ(scene.sprites, nullptr);
+    EXPECT_EQ(scene.positions, nullptr);
+    EXPECT_EQ(scene.sizes, nullptr);
+    EXPECT_EQ(scene.rotations, nullptr);
+    EXPECT_EQ(scene.uvs, nullptr);
+    EXPECT_EQ(scene.colors, nullptr);
+    EXPECT_EQ(scene.batch_keys, nullptr);
     EXPECT_EQ(scene.sprite_count, 0u);
     EXPECT_EQ(scene.sprite_capacity, 0u);
     EXPECT_EQ(scene.materials, nullptr);
@@ -338,7 +343,8 @@ TEST(RenderScene, default_camera_is_zero)
     EXPECT_EQ(defaulted.camera.center_x, 0.0f);
     EXPECT_EQ(defaulted.camera.viewport_width, 0u);
     EXPECT_EQ(defaulted.camera.clear_a, 0.0f);
-    EXPECT_EQ(defaulted.sprites, nullptr);
+    EXPECT_EQ(defaulted.positions, nullptr);
+    EXPECT_EQ(defaulted.batch_keys, nullptr);
     EXPECT_EQ(defaulted.materials, nullptr);
 }
 
@@ -348,7 +354,12 @@ TEST(RenderScene, fill_does_not_write_camera)
     camera.center_x = 3.0f;
     camera.viewport_x = 9;
 
-    rf::core::SpriteInstance sprite_storage{};
+    rf::core::SpritePosition positions[1]{};
+    rf::core::SpriteSize sizes[1]{};
+    rf::core::SpriteRotation rotations[1]{};
+    rf::core::SpriteUv uvs[1]{};
+    rf::core::SpriteColor colors[1]{};
+    rf::core::SpriteBatchKey keys[1]{};
     rf::core::SpriteInstance sprite{};
     sprite.x = -0.0f;
 
@@ -359,7 +370,12 @@ TEST(RenderScene, fill_does_not_write_camera)
 
     rf::core::RenderScene scene{};
     scene.camera = camera;
-    scene.sprites = &sprite_storage;
+    scene.positions = positions;
+    scene.sizes = sizes;
+    scene.rotations = rotations;
+    scene.uvs = uvs;
+    scene.colors = colors;
+    scene.batch_keys = keys;
     scene.sprite_capacity = 1;
     scene.materials = &material_storage;
     scene.material_capacity = 1;
@@ -368,7 +384,7 @@ TEST(RenderScene, fill_does_not_write_camera)
     EXPECT_EQ(scene.camera.center_x, 3.0f);
     EXPECT_EQ(scene.camera.viewport_x, 9u);
     EXPECT_EQ(scene.camera.clear_a, camera.clear_a);
-    EXPECT_TRUE(std::signbit(sprite_storage.x));
+    EXPECT_TRUE(std::signbit(positions[0].x));
 
     ASSERT_EQ(rf::core::fill_materials(scene, &material, 1, &handle), rf::core::EStatus::Ok);
     EXPECT_EQ(scene.camera.center_x, 3.0f);

@@ -119,3 +119,11 @@ Profile `extract` and `build_commands` with the task 18 harness on its 100000-sp
 `extract` leaves an identity-ordered prefix in place and stable-sorts only a prefix that is not ordered. `build_commands` packs each sprite key once. It counting-sorts keys when they share a pass, a layer, and a pipeline, `lo` is already ordered, and the material index is below 256. Every other scene uses `std::stable_sort`. Instances are evaluated once, after that order, into scratch kept on the calling thread, then copied into the stream. `thread_count == 1` does the fill on the caller. A greater count fills sorted spans on `ranges_used` workers.
 
 Check: `perf/rf_perf` prints one `command_hash` for 1 thread and for N threads, and that hash matches the harness scene from task 18. The 1-vs-N command tests stay green. The run does not assert the 2 ms budget. The pull request records the medians.
+
+## 20. CPU performance, second pass
+
+Cut the serial material gather and the instance copy on the task 18 scene. Command bytes and `command_hash` stay the same at 1 thread and at N threads.
+
+When every rotation is zero, keys share a pass, a layer, and a pipeline, `lo` is already ordered, and every material index is below 256, workers count materials and write `out.instances` from a deterministic prefix. `rotation == 0` uses `cos = 1` and `sin = 0`. Every other scene still counting-sorts or stable-sorts into scratch and copies.
+
+Check: `perf/rf_perf` prints one hash for 1 thread and for N, the task 18 hash. An axis-aligned scene matches at 1 thread and at N, including a gap in the material bins and a non-finite product that leaves the stream unchanged. The run does not assert the 2 ms budget. The pull request records the medians.

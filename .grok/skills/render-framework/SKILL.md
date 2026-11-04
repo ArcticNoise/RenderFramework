@@ -7,7 +7,7 @@ description: Public API of the rf render framework. Read this before including h
 
 C++20 static libraries. Namespace root `rf`. Public headers are only under `include/rf/`. The umbrella is `include/rf/rf.hpp`.
 
-This document matches the `rf` headers. Lights are specified in `docs/design.md` and are not in the `rf` headers yet. The GL loader is not a public header; it is described below and lives in `src/gl/generated/`. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, ECS extraction, the platform window and offscreen GL context, and the device seam with `GlDevice` below are. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
+This document matches the `rf` headers. The GL loader is not a public header; it is described below and lives in `src/gl/generated/`. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, ECS extraction, the platform window and offscreen GL context, and the device seam with `GlDevice` below are. The performance harness is not a header; see the end of this file. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
 
 ## Libraries
 
@@ -125,6 +125,66 @@ struct SpriteInstance
 
 A default sprite is zeroed, including an empty material and tie-break `{0, 0}`. The pivot is the center. `width` and `height` are world units before scale. `rotation` is radians, counterclockwise, y-up. `uv_rect` is `u0, v0, u1, v1`. `color` is a linear RGBA multiplier. `entity_index` and `entity_generation` are the tie-break. The record is trivially copyable and trivially destructible.
 
+## Light type
+
+`include/rf/core/ELightType.hpp`
+
+```cpp
+enum class ELightType : std::uint8_t
+{
+    Ambient = 1,
+    Directional,
+    Point,
+    Spot,
+};
+```
+
+`Ambient` is 1, `Directional` is 2, `Point` is 3, and `Spot` is 4. Zero is not a named type.
+
+## Light
+
+`include/rf/core/light.hpp`
+
+```cpp
+struct Light
+{
+    ELightType type;
+    float position_x;
+    float position_y;
+    float direction_x;
+    float direction_y;
+    float color_r;
+    float color_g;
+    float color_b;
+    float intensity;
+    float range;
+    float inner_angle;
+    float outer_angle;
+    std::uint32_t tie;
+};
+```
+
+There are no default member initializers. Value-initialization zeroes every field, including a type of `0`. The record is trivially copyable and trivially destructible. Angles are radians. `direction_*` is the direction light travels. `build_commands` reads the scene light list. `GlDevice::submit` shades from that list.
+
+## Light tile
+
+`include/rf/core/light_tile.hpp`
+
+```cpp
+constexpr std::uint32_t k_tile_size = 128;
+constexpr std::uint32_t k_max_lights_per_tile = 16;
+constexpr std::uint32_t k_max_directional_lights = 4;
+constexpr std::uint32_t k_max_lights = 256;
+
+struct LightTile
+{
+    std::uint32_t count;
+    std::uint32_t indices[k_max_lights_per_tile];
+};
+```
+
+There are no default member initializers. Value-initialization zeroes the record. The record is trivially copyable and trivially destructible. `indices[i]` for `i < count` indexes the scene light array. Later slots are `0`. Tiles are 128 pixels. A tile stores at most 16 point or spot lights. The scene holds at most 4 directional lights and 256 lights.
+
 ## Camera
 
 `include/rf/core/camera.hpp`
@@ -179,6 +239,9 @@ struct RenderScene
     SpriteInstance* sprites = nullptr;
     std::uint32_t sprite_count = 0;
     std::uint32_t sprite_capacity = 0;
+    Light* lights = nullptr;
+    std::uint32_t light_count = 0;
+    std::uint32_t light_capacity = 0;
     MaterialDesc* materials = nullptr;
     std::uint32_t material_count = 0;
     std::uint32_t material_capacity = 0;
@@ -193,7 +256,7 @@ EStatus fill_materials(
 EStatus fill_sprites(RenderScene& scene, const SpriteInstance* source, std::uint32_t count);
 ```
 
-The caller owns the arrays. A default scene is a zero camera, null arrays, and zero counts. `camera` is value-initialized. `RenderScene` is trivially copyable and trivially destructible. Neither function allocates, and neither reads or writes `camera`. On failure, the count, the destination prefix, and `handles` are unchanged. The source range and the destination prefix must not overlap.
+The header forward-declares `Light`. The caller owns the arrays. A default scene is a zero camera, null arrays, and zero counts. `camera` is value-initialized. `lights` sits between the sprite span and the material span. `RenderScene` is trivially copyable and trivially destructible. Neither fill function allocates, and neither reads or writes `camera` or `lights`. On failure, the count, the destination prefix, and `handles` are unchanged. The source range and the destination prefix must not overlap.
 
 `fill_materials` checks in order: a null `source` when `count > 0` is `InvalidArgument`; any `normal.generation == 0` is `InvalidArgument`; `count > material_capacity` is `OutOfCapacity`; a null `materials` or a null `handles` when `count > 0` is `InvalidArgument`. On success it copies each desc into `materials[i]`, writes `MaterialHandle{i, 1}`, and sets `material_count = count`. An empty albedo is allowed. Count `0` sets `material_count` to `0` and does not read `source` or `handles`.
 
@@ -392,12 +455,27 @@ struct CommandStream
     std::uint32_t instance_count;
     std::uint32_t instance_capacity;
     BuildStats stats;
+    std::uint32_t viewport_x;
+    std::uint32_t viewport_y;
+    std::uint32_t viewport_width;
+    std::uint32_t viewport_height;
+    const MaterialDesc* materials;
+    std::uint32_t material_count;
+    const Light* lights;
+    std::uint32_t light_count;
+    LightTile* tiles;
+    std::uint32_t tile_count;
+    std::uint32_t tile_capacity;
+    std::uint32_t tiles_x;
+    std::uint32_t tiles_y;
 
     std::uint64_t command_hash() const;
 };
 ```
 
-The header includes `camera_matrices.hpp` and `build_stats.hpp` and forward-declares `DrawSpritesCommand` and `GpuSpriteInstance`. There are no default member initializers. Value-initialization zeroes every field. The record is trivially copyable and trivially destructible. `command_hash` reads the stream. It does not build one and it does not allocate. `draw_count == 0` does not read `draws`. `instance_count == 0` does not read `instances`.
+The header includes `camera_matrices.hpp` and `build_stats.hpp` and forward-declares `DrawSpritesCommand`, `GpuSpriteInstance`, `MaterialDesc`, `Light`, and `LightTile`. There are no default member initializers. Value-initialization zeroes every field. The record is trivially copyable and trivially destructible. `command_hash` reads the stream. It does not build one and it does not allocate. `draw_count == 0` does not read `draws`, `instances`, `materials`, `lights`, or the viewport. `instance_count == 0` does not read `instances`. `tile_count == 0` does not read `tiles`.
+
+`viewport_*` is the shaded-draw rectangle, lower left, y-up, in pixels. `materials` is the table a draw's material handle indexes. `lights` is the forward-light list copied from the scene. `tiles` is caller-owned storage the build fills. `build_commands` copies the viewport from the camera. It does not write `materials`, `material_count`, the `tiles` pointer, or `tile_capacity`. `viewport_*`, `materials`, `material_count`, `lights`, and `light_count` are not hashed. `tile_count == 0` appends no tile bytes.
 
 `command_hash` is FNV-1a 64. Offset basis `14695981039346656037`. Prime `1099511628211`. `-0` becomes `+0` as a float is appended. Every other float is its IEEE-754 bits. Integers are little-endian. The type byte is not padded.
 
@@ -407,8 +485,9 @@ The header includes `camera_matrices.hpp` and `build_stats.hpp` and forward-decl
 4. `u8` `ECommandType::SetCamera`, then `camera.clip[0]` through `camera.clip[15]`.
 5. Each draw: `u8` `ECommandType::DrawSprites`, then `sort_key.value` as `u64`, `pipeline.index`, `pipeline.generation`, `material.index`, `material.generation`, `first_instance`, `instance_count`.
 6. `u32` `instance_count`, then each instance field in declaration order.
+7. When `tile_count > 0`: `u32` `tile_count`, `u32` `tiles_x`, `u32` `tiles_y`, then each tile as `u32` `count` and 16 `u32` indices.
 
-`ranges_used`, the capacities, and the pointers are not hashed.
+`ranges_used`, the capacities, the pointers, `viewport_*`, `material_count`, and `light_count` are not hashed. `tiles_x` and `tiles_y` are hashed only as part of step 7.
 
 ## Build description
 
@@ -452,6 +531,11 @@ Checks, in order:
 15. Batch count greater than `draw_capacity` is `OutOfCapacity`. Zero draws with `draw_capacity == 0` succeeds.
 16. A positive batch count and `draws == nullptr` is `InvalidArgument`.
 17. A non-finite instance field, read in batch order, is `InvalidArgument`. One thread evaluates a temporary. More threads read the worker scratch.
+18. `light_count > light_capacity` is `InvalidArgument`.
+19. `light_count > 256` is `OutOfCapacity`. The light array is not read.
+20. `light_count > 0` and `lights == nullptr` is `InvalidArgument`.
+21. Each light, in index order. A bad type, a non-finite field, a non-finite `color * intensity`, a zero directional or spot direction, a point or spot `range` that is not greater than `0`, or a spot angle with `inner_angle < 0` or `outer_angle < inner_angle` is `InvalidArgument`. The second ambient is `InvalidArgument`. The fifth directional is `OutOfCapacity`.
+22. When any point or spot light is present, `tiles_x` is `ceil(viewport_width / 128)` and `tiles_y` is `ceil(viewport_height / 128)`. A product that overflows or exceeds `tile_capacity` is `OutOfCapacity`. A positive product and `tiles == nullptr` is `InvalidArgument`. No point or spot light skips this check.
 
 `thread_count > 1` starts `ranges_used` threads. Span `i` is a contiguous input interval: the first `sprite_count % ranges_used` spans are one longer than `sprite_count / ranges_used`, and the rest take the quotient. A worker writes scratch slots for its input indices only. The caller joins in ascending index, stable-sorts, batches, and copies scratch into the stream in batch order. `thread_count == 1` skips the scratch and calls the same instance function on the caller. The same scene at 1 thread and at N threads writes the same command bytes and the same `command_hash`. The hash runs on the calling thread after the joins.
 
@@ -466,7 +550,7 @@ yy = scale_y * height * cos(rotation)
 ty = y
 ```
 
-Clear color and the clip matrix store `-0` as `+0` too. `stats.sprite_count` is the scene sprite count. `stats.batch_count` is the draw count. `stats.clipped_lights` is `0`. Counts are replaced. Capacities are not modified. A second build of the same scene writes the same bytes and the same hash.
+Clear color and the clip matrix store `-0` as `+0` too. `stats.sprite_count` is the scene sprite count. `stats.batch_count` is the draw count. Counts are replaced. Capacities are not modified. `lights` and `light_count` are copied from the scene. With no point or spot light, `tile_count`, `tiles_x`, `tiles_y`, and `clipped_lights` are `0` and tile elements are not read. Otherwise the caller thread, after the joins, writes one `LightTile` per screen tile at `ty * tiles_x + tx` (`ty == 0` is the bottom row). A point overlaps a tile when its closed disk of radius `range` touches the tile's closed world box, including the shared edge. A spot also requires its closed outer cone to touch that box. `outer_angle >= π` uses the disk only. Each tile keeps the 16 highest intensities. Equal intensity keeps the lower `tie`, then the lower input index. Stored indices are ascending input order. A point or spot light missing from any tile it overlaps increments `clipped_lights` once, not once per tile. Off-screen lights are not clipped. Ambient and directional lights are not tile entries. A second build of the same scene writes the same bytes and the same hash. One thread and N threads write the same tile bytes and the same hash.
 
 The empty scene is `sprite_count == 0`, `material_count == 0`, and a camera `camera_matrices` accepts: center `(0, 0)`, `half_extent_y == 1`, `aspect == 1`, viewport extent `(1, 1)`, clear `(0, 0, 0, 0)`. It returns `Ok`, no draws, `ranges_used == 0`, and stored `clip[12]` and `clip[13]` are `+0`. A default scene is `InvalidArgument` because `aspect == 0`. Two empty builds hash equal.
 
@@ -954,7 +1038,7 @@ protected:
 
 The header includes `EStatus.hpp` and the three GPU handle headers. It forward-declares `TextureDesc`, `TextureUpload`, `BufferDesc`, `PipelineDesc`, and `CommandStream`. Copy is deleted. `~Device` is defined in a Core `.cpp`. No `dynamic_cast`. No RTTI. Core tests do not subclass `Device`.
 
-`submit` is the seam for clear, camera uniforms, and one instanced draw per `DrawSprites`. `GlDevice::submit` returns `Unsupported` and does not read the stream. The clear and the draws are later tasks.
+`submit` is the seam for a clear, camera uniforms, and one instanced draw per `DrawSprites`. `GlDevice::submit` writes the clear into the framebuffer the caller has bound, then draws when `draw_count > 0`. The checks are in the `GlDevice` section.
 
 ### GL device description
 
@@ -1089,7 +1173,7 @@ Storage is allocated with a null data pointer. The previous binding for that tar
 5. A null loader pointer is `BackendFailure`.
 6. A shader name of 0, a compile failure, a program name of 0, or a link failure is `BackendFailure`.
 
-On success the GL name is a program object. The shaders are detached and deleted. The program stays. The blend is stored and `glBlendFunc` is not called. The builtin source is a 4.1 core vertex shader that writes `gl_Position` and a fragment shader that writes a constant color. All three blends use that source. The lighting shader is a later task.
+On success the GL name is a program object. The shaders are detached and deleted. The program stays. The blend is stored and `glBlendFunc` is not called at create. The builtin source is a 4.1 core forward shader: a center-pivot y-up unit quad, one instanced triangle strip, albedo on unit 0, normal on unit 1. An empty albedo samples a device-owned white texel. A missing normal is rejected by `submit`. Lighting is Lambertian in linear color for ambient, directional, point, and spot lights. `direction` is the direction light travels. At most one ambient and 4 directional lights. With `tile_count == 0` the shader loops at most 16 point or spot lights. With a tile grid the fragment shades the lights stored for its screen tile, at most 16, from an `RGBA32F` texture. The scene may hold 256 lights. The pipeline blend selects opaque, straight alpha, or premultiplied at the draw. A linear framebuffer is sRGB-encoded in the shader. An sRGB framebuffer is written linear with `GL_FRAMEBUFFER_SRGB`. All three blends use that source.
 
 `destroy_texture`, `destroy_buffer`, and `destroy_pipeline` check, in order.
 
@@ -1102,7 +1186,19 @@ On success the GL name is a program object. The shaders are detached and deleted
 
 `texture_name`, `buffer_name`, `pipeline_name`, and `pipeline_blend` return `InvalidArgument` when the device is not initialized and `StaleHandle` for a stale handle, leaving `out` unchanged. A name query after `destroy_*` is `StaleHandle` even while the queued GL name still exists. `frame_ring` returns the owned ring. Before `init` that ring is not initialized.
 
-`submit` returns `Unsupported` and does not read the stream.
+`submit` checks, in order. It does not modify the stream, so `command_hash` is unchanged. It does not call `begin_frame` or `end_frame`.
+
+1. Not initialized is `InvalidArgument`. The stream is not read. GL is not called.
+2. A non-finite clear channel, in the order `clear_r`, `clear_g`, `clear_b`, `clear_a`, is `InvalidArgument`. GL is not called.
+3. `draw_count > 0` checks the shaded draw before GL. A null `draws`, a zero viewport, a non-finite clip element, a bad light, a null material or instance pointer, a draw range that does not fit, or a non-finite instance is `InvalidArgument`. A second ambient is `InvalidArgument`. A fifth directional is `OutOfCapacity`. More than 256 lights is `OutOfCapacity`. With `tile_count == 0`, a seventeenth point or spot is `OutOfCapacity`. With `tile_count > 0`, the grid must match the viewport, each tile holds at most 16 point or spot indices, and the flat 16-light cap is not applied. A material handle whose generation is not `1`, a texture that is not live, or a pipeline that is not live is `StaleHandle`. `normal.generation == 0` is `InvalidArgument`. No open frame is `InvalidArgument`. `instance_count` above the device capacity is `OutOfCapacity`. The tile texture is created before the clear. `draw_count == 0` does not read those fields.
+4. A null loader pointer this call needs is `BackendFailure`. GL is not called.
+5. Creating the quad, the instance buffers, or the white albedo fails as `BackendFailure` and leaves the framebuffer unchanged.
+6. The clear runs. A GL failure is `BackendFailure`.
+7. Each draw then runs. A GL failure is `BackendFailure`. The clear may already be stored. `submit` does not modify the stream.
+
+When `instance_count > 0`, the instance prefix is copied into the newest open epoch's slot buffer with `glMapBufferRange` (write, invalidate-range, unsynchronized) and the slot is fenced with `glFenceSync`. The next map of that slot waits with `glClientWaitSync` first. `instance_count == 0` does not map. A draw whose `instance_count` is 0 issues no `glDrawArraysInstanced`. Every other draw is one instanced draw. `instance_count` above the device capacity is `OutOfCapacity` and does not map. `instance_count` equal to that capacity maps the whole buffer.
+
+A return before any GL call leaves the bound framebuffer unchanged and does not drain `glGetError`. On success the flag is clear. The clear target is the draw framebuffer the caller bound. Scissor, dither, and `GL_FRAMEBUFFER_SRGB` are disabled for the clear, the color mask is set to all true, and those four are restored. An 8-bit channel is `round(clamp(c, 0, 1) * 255)` with ties to even. `-0` stores `0`. Draw and read buffers are left aimed at the cleared buffer: `GL_COLOR_ATTACHMENT0` for a framebuffer object, otherwise `GL_BACK` when `GL_DOUBLEBUFFER` is true and `GL_FRONT` when it is not. `glClear` uses the color bit only. The committed clear golden is exact on any renderer; the 1-level shaded tolerance does not apply.
 
 A call that invokes GL drains `glGetError` before that work and again before it returns. `Ok` and `BackendFailure` from that work leave the flag clear. A return before any GL call does not drain the flag. `glGetError` after each `Ok` is `GL_NO_ERROR`.
 
@@ -1155,3 +1251,7 @@ struct Version
 | `RF_VERSION_PATCH` | `0` |
 
 Do not define these before including a public header.
+
+## Performance harness
+
+Not a public header. `rf_perf` is a separate executable (`RF_BUILD_PERF`, default ON). The scene, the sample counts, the median and p95, and the `command_hash` check are in the Performance section of `docs/design.md`. How to run it is in `README.md`. The libraries still do not read `std::chrono`. CPU times are the numbers to compare. A llvmpipe submit time is not the GPU budget.

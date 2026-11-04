@@ -2,6 +2,7 @@
 #include "gl_device_slots.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <rf/core/EBlendMode.hpp>
 #include <rf/core/ELightType.hpp>
@@ -18,6 +19,14 @@
 namespace
 {
     constexpr std::uint32_t k_instance_stride = 80;
+    constexpr rf::gl::GLbitfield k_map_write = 0x0002;
+    constexpr rf::gl::GLbitfield k_map_invalidate_range = 0x0004;
+    constexpr rf::gl::GLbitfield k_map_unsynchronized = 0x0020;
+    constexpr rf::gl::GLenum k_sync_gpu_commands_complete = 0x9117;
+    constexpr rf::gl::GLbitfield k_sync_flush_commands = 0x00000001;
+    constexpr rf::gl::GLuint64 k_timeout_ignored = 0xFFFFFFFFFFFFFFFFull;
+    constexpr rf::gl::GLenum k_already_signaled = 0x911A;
+    constexpr rf::gl::GLenum k_condition_satisfied = 0x911C;
     constexpr std::uint32_t k_max_directional = rf::core::k_max_directional_lights;
     constexpr std::uint32_t k_max_point = rf::core::k_max_lights_per_tile;
     constexpr std::uint32_t k_tile_texels = 1 + rf::core::k_max_lights_per_tile * 3;
@@ -387,6 +396,92 @@ namespace
                                         static_cast<rf::gl::GLenum>(dst_alpha));
         }
     };
+
+    rf::core::EStatus wait_slot(void*& fence)
+    {
+        if (fence == nullptr)
+        {
+            return rf::core::EStatus::Ok;
+        }
+
+        const auto sync = static_cast<rf::gl::GLsync>(fence);
+        const rf::gl::GLenum result =
+            rf::gl::glClientWaitSync(sync, k_sync_flush_commands, k_timeout_ignored);
+
+        if (result != k_already_signaled && result != k_condition_satisfied)
+        {
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        rf::gl::glDeleteSync(sync);
+        fence = nullptr;
+
+        if (drain_errors())
+        {
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        return rf::core::EStatus::Ok;
+    }
+
+    rf::core::EStatus signal_slot(void*& fence)
+    {
+        const rf::gl::GLsync sync = rf::gl::glFenceSync(k_sync_gpu_commands_complete, 0);
+
+        if (sync == nullptr || drain_errors())
+        {
+            if (sync != nullptr)
+            {
+                rf::gl::glDeleteSync(sync);
+            }
+
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        fence = sync;
+        return rf::core::EStatus::Ok;
+    }
+
+    rf::core::EStatus map_instances(std::uint32_t buffer_name,
+                                    void*& fence,
+                                    const rf::core::GpuSpriteInstance* instances,
+                                    std::uint32_t count)
+    {
+        const rf::core::EStatus waited = wait_slot(fence);
+
+        if (waited != rf::core::EStatus::Ok)
+        {
+            return waited;
+        }
+
+        rf::gl::glBindBuffer(k_array_buffer, buffer_name);
+        const rf::gl::GLsizeiptr bytes =
+            static_cast<rf::gl::GLsizeiptr>(static_cast<std::uint64_t>(count) * k_instance_stride);
+        void* mapped =
+            rf::gl::glMapBufferRange(k_array_buffer,
+                                     0,
+                                     bytes,
+                                     k_map_write | k_map_invalidate_range | k_map_unsynchronized);
+
+        if (mapped == nullptr || drain_errors())
+        {
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        std::memcpy(mapped, instances, static_cast<std::size_t>(bytes));
+        const rf::gl::GLboolean unmapped = rf::gl::glUnmapBuffer(k_array_buffer);
+
+        if (unmapped == 0 || drain_errors())
+        {
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        return rf::core::EStatus::Ok;
+    }
 
     void bind_attribs(std::uint32_t first_instance)
     {
@@ -821,7 +916,9 @@ void main()
                rf::gl::glDeleteVertexArrays != nullptr && rf::gl::glBindVertexArray != nullptr &&
                rf::gl::glGenBuffers != nullptr && rf::gl::glDeleteBuffers != nullptr &&
                rf::gl::glBindBuffer != nullptr && rf::gl::glBufferData != nullptr &&
-               rf::gl::glBufferSubData != nullptr && rf::gl::glVertexAttribPointer != nullptr &&
+               rf::gl::glMapBufferRange != nullptr && rf::gl::glUnmapBuffer != nullptr &&
+               rf::gl::glFenceSync != nullptr && rf::gl::glClientWaitSync != nullptr &&
+               rf::gl::glDeleteSync != nullptr && rf::gl::glVertexAttribPointer != nullptr &&
                rf::gl::glEnableVertexAttribArray != nullptr &&
                rf::gl::glVertexAttribDivisor != nullptr &&
                rf::gl::glDrawArraysInstanced != nullptr && rf::gl::glUseProgram != nullptr &&
@@ -842,6 +939,21 @@ void main()
     void GlDevice::release_draw_objects()
     {
         bool touched = false;
+
+        if (rf::gl::glDeleteSync != nullptr)
+        {
+            for (std::uint32_t i = 0; i < 4; ++i)
+            {
+                if (instance_fences_[i] == nullptr)
+                {
+                    continue;
+                }
+
+                rf::gl::glDeleteSync(static_cast<rf::gl::GLsync>(instance_fences_[i]));
+                instance_fences_[i] = nullptr;
+                touched = true;
+            }
+        }
 
         if (quad_array_ != 0 && rf::gl::glDeleteVertexArrays != nullptr)
         {
@@ -1417,16 +1529,23 @@ void main()
         }
 
         rf::gl::glBindVertexArray(quad_array_);
+        bool uploaded = false;
 
         if (stream.instance_count > 0)
         {
-            rf::gl::glBindBuffer(k_array_buffer, instance_names_[slot]);
-            rf::gl::glBufferSubData(
-                k_array_buffer,
-                0,
-                static_cast<rf::gl::GLsizeiptr>(static_cast<std::uint64_t>(stream.instance_count) *
-                                                k_instance_stride),
-                stream.instances);
+            const rf::core::EStatus mapped = map_instances(instance_names_[slot],
+                                                           instance_fences_[slot],
+                                                           stream.instances,
+                                                           stream.instance_count);
+
+            if (mapped != rf::core::EStatus::Ok)
+            {
+                guard.restore();
+                drain_errors();
+                return mapped;
+            }
+
+            uploaded = true;
         }
 
         float ambient[3] = {};
@@ -1446,6 +1565,8 @@ void main()
                     point_color,
                     point_spot,
                     point_count);
+
+        rf::core::EStatus draw_status = rf::core::EStatus::Ok;
 
         for (std::uint32_t draw_index = 0; draw_index < stream.draw_count; ++draw_index)
         {
@@ -1520,16 +1641,24 @@ void main()
 
             if (drain_errors())
             {
-                guard.restore();
-                drain_errors();
-                return rf::core::EStatus::BackendFailure;
+                draw_status = rf::core::EStatus::BackendFailure;
+                break;
             }
+        }
+
+        rf::core::EStatus fence_status = rf::core::EStatus::Ok;
+
+        if (uploaded)
+        {
+            fence_status = signal_slot(instance_fences_[slot]);
         }
 
         guard.restore();
 
-        if (drain_errors())
+        if (draw_status != rf::core::EStatus::Ok || fence_status != rf::core::EStatus::Ok ||
+            drain_errors())
         {
+            drain_errors();
             return rf::core::EStatus::BackendFailure;
         }
 

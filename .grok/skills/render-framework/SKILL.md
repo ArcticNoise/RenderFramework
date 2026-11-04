@@ -7,7 +7,7 @@ description: Public API of the rf render framework. Read this before including h
 
 C++20 static libraries. Namespace root `rf`. Public headers are only under `include/rf/`. The umbrella is `include/rf/rf.hpp`.
 
-This document matches the `rf` headers. The GL loader is not a public header; it is described below and lives in `src/gl/generated/`. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, ECS extraction, the platform window and offscreen GL context, and the device seam with `GlDevice` below are. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
+This document matches the `rf` headers. The GL loader is not a public header; it is described below and lives in `src/gl/generated/`. Status, the four handle types, the material and sprite scene storage, the camera matrix, the sort keys, the command build, the frame ring, ECS extraction, the platform window and offscreen GL context, and the device seam with `GlDevice` below are. The performance harness is not a header; see the end of this file. `include/rf/rf.hpp` includes `extract.hpp`. It does not include `sprite_renderer.hpp`, `scene_binding.hpp`, or `extract_sprites.hpp`, because those include `<ecs/...>`. Include `extract_sprites.hpp` from a translation unit that links `Rendering.ECS`. The ECS calls match the pinned submodule headers: `ecs::Entity` (`index`, `generation`, `is_null()` when `index == 0`), `SystemContext` (`world()`, `dt()`, `frame()`, `each`, `create` / `destroy` / `add` / `remove`), `set_singleton` / `singleton` (`const T*`), `Reads` / `Writes`, `EPhase` (`Early`, `Update`, `Late`), `Result` / `EStatus`, and `World::state_hash()`.
 
 ## Libraries
 
@@ -1196,6 +1196,8 @@ On success the GL name is a program object. The shaders are detached and deleted
 6. The clear runs. A GL failure is `BackendFailure`.
 7. Each draw then runs. A GL failure is `BackendFailure`. The clear may already be stored. `submit` does not modify the stream.
 
+When `instance_count > 0`, the instance prefix is copied into the newest open epoch's slot buffer with `glMapBufferRange` (write, invalidate-range, unsynchronized) and the slot is fenced with `glFenceSync`. The next map of that slot waits with `glClientWaitSync` first. `instance_count == 0` does not map. A draw whose `instance_count` is 0 issues no `glDrawArraysInstanced`. Every other draw is one instanced draw. `instance_count` above the device capacity is `OutOfCapacity` and does not map. `instance_count` equal to that capacity maps the whole buffer.
+
 A return before any GL call leaves the bound framebuffer unchanged and does not drain `glGetError`. On success the flag is clear. The clear target is the draw framebuffer the caller bound. Scissor, dither, and `GL_FRAMEBUFFER_SRGB` are disabled for the clear, the color mask is set to all true, and those four are restored. An 8-bit channel is `round(clamp(c, 0, 1) * 255)` with ties to even. `-0` stores `0`. Draw and read buffers are left aimed at the cleared buffer: `GL_COLOR_ATTACHMENT0` for a framebuffer object, otherwise `GL_BACK` when `GL_DOUBLEBUFFER` is true and `GL_FRONT` when it is not. `glClear` uses the color bit only. The committed clear golden is exact on any renderer; the 1-level shaded tolerance does not apply.
 
 A call that invokes GL drains `glGetError` before that work and again before it returns. `Ok` and `BackendFailure` from that work leave the flag clear. A return before any GL call does not drain the flag. `glGetError` after each `Ok` is `GL_NO_ERROR`.
@@ -1249,3 +1251,7 @@ struct Version
 | `RF_VERSION_PATCH` | `0` |
 
 Do not define these before including a public header.
+
+## Performance harness
+
+Not a public header. `rf_perf` is a separate executable (`RF_BUILD_PERF`, default ON). The scene, the sample counts, the median and p95, and the `command_hash` check are in the Performance section of `docs/design.md`. How to run it is in `README.md`. The libraries still do not read `std::chrono`. CPU times are the numbers to compare. A llvmpipe submit time is not the GPU budget.

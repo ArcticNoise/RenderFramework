@@ -125,6 +125,7 @@ namespace rf::gl
         std::uint32_t instance_capacity_ = 0;
         std::uint32_t quad_array_ = 0;
         std::uint32_t instance_names_[4] = {};
+        void* instance_fences_[4] = {};
         std::uint32_t white_name_ = 0;
         std::uint32_t tile_name_ = 0;
     };

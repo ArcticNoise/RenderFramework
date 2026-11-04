@@ -8,6 +8,7 @@ add_executable(
     core/frame_ring_test.cpp
     core/sort_key_test.cpp)
 target_link_libraries(rf_core_tests PRIVATE Rendering.Core GTest::gtest_main rf_warnings)
+rf_msvc_no_exceptions(rf_core_tests)
 
 add_executable(
     rf_ecs_tests
@@ -15,6 +16,7 @@ add_executable(
     ecs/late_system_test.cpp
     ecs/extract_test.cpp)
 target_link_libraries(rf_ecs_tests PRIVATE Rendering.ECS GTest::gtest_main rf_warnings)
+rf_msvc_no_exceptions(rf_ecs_tests)
 
 add_executable(
     rf_gl_tests
@@ -25,6 +27,7 @@ add_executable(
     gl/gl_device_test.cpp
     gl/clear_golden_test.cpp)
 target_link_libraries(rf_gl_tests PRIVATE Rendering.Backend.OpenGL GTest::gtest_main rf_warnings)
+rf_msvc_no_exceptions(rf_gl_tests)
 target_include_directories(rf_gl_tests PRIVATE "${CMAKE_SOURCE_DIR}/src/gl")
 target_compile_definitions(rf_gl_tests PRIVATE "RF_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 if(WIN32)

@@ -1305,11 +1305,6 @@ namespace
 
 TEST_F(SpriteGpu, tiled_shade_matches_the_unculled_reference)
 {
-    if (!renderer_is_llvmpipe())
-    {
-        GTEST_SKIP() << "shaded pixels are compared on llvmpipe";
-    }
-
     constexpr std::uint32_t k_size = 4;
     ColorTarget target;
     ASSERT_TRUE(target.bind(k_size, k_size));
@@ -1430,5 +1425,21 @@ TEST_F(SpriteGpu, tiled_shade_matches_the_unculled_reference)
         }
     }
 
-    expect_within_one(pixels, reference);
+    ASSERT_EQ(pixels.size(), reference.size());
+
+    for (std::size_t index = 0; index < pixels.size(); ++index)
+    {
+        const int tolerance = index % 4u == 3u ? 0 : k_shade_tolerance;
+        expect_channel(pixels[index], static_cast<int>(reference[index]), tolerance);
+
+        const int delta =
+            static_cast<int>(pixels[index]) > static_cast<int>(reference[index])
+                ? static_cast<int>(pixels[index]) - static_cast<int>(reference[index])
+                : static_cast<int>(reference[index]) - static_cast<int>(pixels[index]);
+
+        if (delta > tolerance)
+        {
+            return;
+        }
+    }
 }

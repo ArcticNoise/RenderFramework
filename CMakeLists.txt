@@ -13,17 +13,23 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Exceptions and RTTI are off for the whole build, including GoogleTest.
-# A second /EHsc or /GR on MSVC becomes an error under /WX, so the defaults are
-# replaced once here instead of appended per target.
-if(MSVC)
-    string(REGEX REPLACE "/EHsc" "/EHs-c-" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
-    string(REGEX REPLACE "/GR($| )" "/GR-\\1" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
-endif()
-
+# Warnings, exceptions, and RTTI are scoped to rf targets. ECSFramework keeps
+# the toolchain defaults (its own /W4 /WX, and the platform /EHsc). Stripping
+# /EHsc from CMAKE_CXX_FLAGS would compile that project and GoogleTest without
+# unwind semantics, and their /WX would reject C4530 from <vector> and <chrono>.
 add_library(rf_warnings INTERFACE)
 if(MSVC)
-    target_compile_options(rf_warnings INTERFACE /W4 /WX /permissive- /Zc:__cplusplus /fp:precise)
+    target_compile_options(
+        rf_warnings
+        INTERFACE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /fp:precise
+            /EHs-c-
+            /GR-)
+    target_compile_definitions(rf_warnings INTERFACE _HAS_EXCEPTIONS=0)
 else()
     target_compile_options(
         rf_warnings
@@ -37,11 +43,28 @@ else()
             -fno-fast-math)
 endif()
 
+# The Visual Studio generator turns the platform /EHsc into
+# <ExceptionHandling>Sync</ExceptionHandling>. /EHs-c- is not in the flag table,
+# so it is appended and D9025 becomes an error under /WX. This sheet clears
+# ExceptionHandling on the targets that opt in; AdditionalOptions still passes
+# /EHs-c-.
+set(RF_MSVC_NO_EXCEPTIONS_PROPS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/msvc_no_exceptions.props")
+
+function(rf_msvc_no_exceptions target)
+    if(MSVC AND CMAKE_GENERATOR MATCHES "Visual Studio")
+        set_property(
+            TARGET ${target}
+            APPEND
+            PROPERTY VS_PROJECT_IMPORT "${RF_MSVC_NO_EXCEPTIONS_PROPS}")
+    endif()
+endfunction()
+
 find_package(Threads REQUIRED)
 
 add_library(Rendering.Core STATIC
     src/core/build_commands.cpp
     src/core/camera_matrices.cpp
+    src/core/device.cpp
     src/core/frame_ring.cpp
     src/core/command_stream.cpp
     src/core/module_info.cpp
@@ -50,17 +73,53 @@ add_library(Rendering.ECS STATIC
     src/ecs/extract.cpp
     src/ecs/extract_sprites.cpp
     src/ecs/module_info.cpp)
-add_library(Rendering.Backend.OpenGL STATIC src/gl/module_info.cpp)
+set(RF_GL_PLATFORM_SOURCES
+    src/gl/generated/gl_functions.cpp
+    src/gl/gl_device.cpp
+    src/gl/sprite_submit.cpp
+    src/gl/platform/event_queue.cpp
+    src/gl/platform/gl_context.cpp
+    src/gl/platform/gl_version.cpp
+    src/gl/platform/utf8.cpp
+    src/gl/platform/window.cpp)
+if(WIN32)
+    list(APPEND RF_GL_PLATFORM_SOURCES
+        src/gl/platform/gl_context_win32.cpp
+        src/gl/platform/window_win32.cpp)
+elseif(UNIX)
+    list(APPEND RF_GL_PLATFORM_SOURCES
+        src/gl/platform/gl_context_x11.cpp
+        src/gl/platform/window_x11.cpp
+        src/gl/platform/x11_error.cpp)
+else()
+    message(FATAL_ERROR "Rendering.Backend.OpenGL has no window for this platform")
+endif()
+
+add_library(Rendering.Backend.OpenGL STATIC src/gl/module_info.cpp ${RF_GL_PLATFORM_SOURCES})
 
 foreach(target Rendering.Core Rendering.ECS Rendering.Backend.OpenGL)
     target_include_directories(${target} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(${target} PRIVATE rf_warnings)
     target_compile_features(${target} PUBLIC cxx_std_20)
+    rf_msvc_no_exceptions(${target})
 endforeach()
+
+target_include_directories(Rendering.Backend.OpenGL PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gl)
 
 target_link_libraries(Rendering.Core PUBLIC Threads::Threads)
 target_link_libraries(Rendering.ECS PUBLIC Rendering.Core)
 target_link_libraries(Rendering.Backend.OpenGL PUBLIC Rendering.Core)
+if(WIN32)
+    # Wide Win32 entry points. Without these, IDC_ARROW is an LPCSTR and
+    # LoadCursorW does not compile under /permissive-.
+    target_compile_definitions(Rendering.Backend.OpenGL PRIVATE UNICODE _UNICODE)
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(Rendering.Backend.OpenGL PUBLIC user32 gdi32 OpenGL::GL)
+elseif(UNIX)
+    find_package(X11 REQUIRED)
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(Rendering.Backend.OpenGL PUBLIC X11::X11 OpenGL::GL)
+endif()
 
 # Pin a739570b36535030a8b6eadec13f26767a5c1464. The alias is created by that
 # project's CMakeLists. A missing checkout fails configure.
@@ -75,9 +134,15 @@ if(NOT TARGET ECSFramework::ECSFramework)
 endif()
 target_link_libraries(Rendering.ECS PUBLIC ECSFramework::ECSFramework)
 
-add_executable(rf_perf tools/rf_perf.cpp)
-target_link_libraries(rf_perf PRIVATE Rendering.ECS rf_warnings)
-target_compile_features(rf_perf PRIVATE cxx_std_20)
+# Times extract, build_commands, and submit from outside the libraries.
+option(RF_BUILD_PERF "Build the rf_perf harness" ON)
+if(RF_BUILD_PERF)
+    add_executable(rf_perf perf/rf_perf.cpp)
+    target_link_libraries(rf_perf PRIVATE Rendering.ECS Rendering.Backend.OpenGL rf_warnings)
+    target_include_directories(rf_perf PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gl")
+    target_compile_features(rf_perf PRIVATE cxx_std_20)
+    rf_msvc_no_exceptions(rf_perf)
+endif()
 
 option(RF_BUILD_TESTS "Build unit tests" ${PROJECT_IS_TOP_LEVEL})
 if(RF_BUILD_TESTS)
@@ -107,6 +172,19 @@ if(RF_BUILD_TESTS)
             target_compile_options(gtest_main PRIVATE -fno-exceptions -fno-rtti -w)
         endif()
     endif()
+endif()
+
+# Ninja and Makefiles concatenate flags. /EHsc from the platform file plus our
+# /EHs-c- warns D9025, which /WX rejects. Drop the platform flags in this
+# directory only after ECSFramework and GoogleTest have copied them. The
+# Visual Studio generator does not need this; rf_msvc_no_exceptions overrides
+# ExceptionHandling per target.
+if(MSVC AND NOT CMAKE_GENERATOR MATCHES "Visual Studio")
+    string(REGEX REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+    string(REGEX REPLACE "(^| )/GR($| )" "\\1" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+endif()
+
+if(RF_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
 endif()

@@ -1,0 +1,16 @@
+# Pinned Khronos OpenGL registry. Apache-2.0.
+# Upstream commit 1cdd228e34966dd6b95bd203e9f84faba0f371a1
+# tools/gen_gl_loader.py reads the local files and checks these hashes.
+# It does not download. Configure and build do not run the script.
+
+gl.xml url https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/1cdd228e34966dd6b95bd203e9f84faba0f371a1/xml/gl.xml
+gl.xml sha256 b9ca2cfa5c676e901c20d34af3407f1687cde0f1336a5ff7a8974d04c7494ad3
+gl.xml local tools/khronos/gl.xml
+
+glx.xml url https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/1cdd228e34966dd6b95bd203e9f84faba0f371a1/xml/glx.xml
+glx.xml sha256 e977a1518ad70bde5fd25bf29941361cc7ef76836e2611d8ddcd625b3209a598
+glx.xml local tools/khronos/glx.xml
+
+wgl.xml url https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/1cdd228e34966dd6b95bd203e9f84faba0f371a1/xml/wgl.xml
+wgl.xml sha256 9172b2f34cff8eb19ee5c1651b040019c0290a7075679df3a6da2a5f6ffd1f73
+wgl.xml local tools/khronos/wgl.xml

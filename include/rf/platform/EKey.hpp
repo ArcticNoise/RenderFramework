@@ -1,0 +1,55 @@
+#pragma once
+
+#include <cstdint>
+
+namespace rf::platform
+{
+    enum class EKey : std::uint16_t
+    {
+        Unknown = 0,
+        A = 1,
+        B,
+        C,
+        D,
+        E,
+        F,
+        G,
+        H,
+        I,
+        J,
+        K,
+        L,
+        M,
+        N,
+        O,
+        P,
+        Q,
+        R,
+        S,
+        T,
+        U,
+        V,
+        W,
+        X,
+        Y,
+        Z,
+        Digit0,
+        Digit1,
+        Digit2,
+        Digit3,
+        Digit4,
+        Digit5,
+        Digit6,
+        Digit7,
+        Digit8,
+        Digit9,
+        Left,
+        Right,
+        Up,
+        Down,
+        Escape,
+        Shift,
+        Control,
+        Alt,
+    };
+} // namespace rf::platform

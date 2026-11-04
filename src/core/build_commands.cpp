@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <numbers>
 #include <rf/core/EBlendMode.hpp>
+#include <rf/core/ELightType.hpp>
 #include <rf/core/build_commands.hpp>
 #include <rf/core/build_desc.hpp>
 #include <rf/core/camera.hpp>
@@ -12,6 +14,8 @@
 #include <rf/core/command_stream.hpp>
 #include <rf/core/draw_sprites_command.hpp>
 #include <rf/core/gpu_sprite_instance.hpp>
+#include <rf/core/light.hpp>
+#include <rf/core/light_tile.hpp>
 #include <rf/core/material_desc.hpp>
 #include <rf/core/pipeline_handle.hpp>
 #include <rf/core/render_scene.hpp>
@@ -27,8 +31,15 @@ namespace
     using rf::core::CommandStream;
     using rf::core::DrawSpritesCommand;
     using rf::core::EBlendMode;
+    using rf::core::ELightType;
     using rf::core::EStatus;
     using rf::core::GpuSpriteInstance;
+    using rf::core::k_max_directional_lights;
+    using rf::core::k_max_lights;
+    using rf::core::k_max_lights_per_tile;
+    using rf::core::k_tile_size;
+    using rf::core::Light;
+    using rf::core::LightTile;
     using rf::core::PipelineHandle;
     using rf::core::RenderScene;
     using rf::core::SpriteInstance;
@@ -448,12 +459,514 @@ namespace
         return EStatus::Ok;
     }
 
+    struct LightGrid
+    {
+        std::uint32_t tiles_x;
+        std::uint32_t tiles_y;
+        bool active;
+    };
+
+    std::uint32_t tile_axis(std::uint32_t extent)
+    {
+        const std::uint32_t whole = extent / k_tile_size;
+
+        if (extent % k_tile_size == 0)
+        {
+            return whole;
+        }
+
+        return whole + 1;
+    }
+
+    EStatus validate_light(const Light& light, std::uint32_t& ambient, std::uint32_t& directional)
+    {
+        const ELightType type = light.type;
+
+        if (type != ELightType::Ambient && type != ELightType::Directional &&
+            type != ELightType::Point && type != ELightType::Spot)
+        {
+            return EStatus::InvalidArgument;
+        }
+
+        const float fields[] = {
+            light.position_x,
+            light.position_y,
+            light.direction_x,
+            light.direction_y,
+            light.color_r,
+            light.color_g,
+            light.color_b,
+            light.intensity,
+            light.range,
+            light.inner_angle,
+            light.outer_angle,
+        };
+
+        for (const float value : fields)
+        {
+            if (!finite_float(value))
+            {
+                return EStatus::InvalidArgument;
+            }
+        }
+
+        if (!finite_float(light.color_r * light.intensity) ||
+            !finite_float(light.color_g * light.intensity) ||
+            !finite_float(light.color_b * light.intensity))
+        {
+            return EStatus::InvalidArgument;
+        }
+
+        if (type == ELightType::Directional || type == ELightType::Spot)
+        {
+            if (light.direction_x * light.direction_x + light.direction_y * light.direction_y ==
+                0.0f)
+            {
+                return EStatus::InvalidArgument;
+            }
+        }
+
+        if (type == ELightType::Point || type == ELightType::Spot)
+        {
+            if (!(light.range > 0.0f))
+            {
+                return EStatus::InvalidArgument;
+            }
+        }
+
+        if (type == ELightType::Spot)
+        {
+            if (light.inner_angle < 0.0f || light.outer_angle < light.inner_angle)
+            {
+                return EStatus::InvalidArgument;
+            }
+        }
+
+        if (type == ELightType::Ambient)
+        {
+            ++ambient;
+
+            if (ambient > 1)
+            {
+                return EStatus::InvalidArgument;
+            }
+        }
+        else if (type == ELightType::Directional)
+        {
+            ++directional;
+
+            if (directional > k_max_directional_lights)
+            {
+                return EStatus::OutOfCapacity;
+            }
+        }
+
+        return EStatus::Ok;
+    }
+
+    EStatus prepare_light_grid(const RenderScene& scene, const CommandStream& out, LightGrid& grid)
+    {
+        grid.tiles_x = 0;
+        grid.tiles_y = 0;
+        grid.active = false;
+
+        if (scene.light_count > scene.light_capacity)
+        {
+            return EStatus::InvalidArgument;
+        }
+
+        if (scene.light_count > k_max_lights)
+        {
+            return EStatus::OutOfCapacity;
+        }
+
+        if (scene.light_count > 0 && scene.lights == nullptr)
+        {
+            return EStatus::InvalidArgument;
+        }
+
+        std::uint32_t ambient = 0;
+        std::uint32_t directional = 0;
+        bool points = false;
+
+        for (std::uint32_t i = 0; i < scene.light_count; ++i)
+        {
+            const EStatus status = validate_light(scene.lights[i], ambient, directional);
+
+            if (status != EStatus::Ok)
+            {
+                return status;
+            }
+
+            const ELightType type = scene.lights[i].type;
+
+            if (type == ELightType::Point || type == ELightType::Spot)
+            {
+                points = true;
+            }
+        }
+
+        if (!points)
+        {
+            return EStatus::Ok;
+        }
+
+        grid.tiles_x = tile_axis(scene.camera.viewport_width);
+        grid.tiles_y = tile_axis(scene.camera.viewport_height);
+
+        if (grid.tiles_y > (std::numeric_limits<std::uint32_t>::max() / grid.tiles_x))
+        {
+            return EStatus::OutOfCapacity;
+        }
+
+        const std::uint32_t tile_count = grid.tiles_x * grid.tiles_y;
+
+        if (tile_count > out.tile_capacity)
+        {
+            return EStatus::OutOfCapacity;
+        }
+
+        if (out.tiles == nullptr)
+        {
+            return EStatus::InvalidArgument;
+        }
+
+        grid.active = true;
+        return EStatus::Ok;
+    }
+
+    struct WorldBox
+    {
+        float min_x;
+        float min_y;
+        float max_x;
+        float max_y;
+    };
+
+    float window_to_world(float window, float origin, float extent, float center, float half)
+    {
+        const float clip = ((window - origin) / extent) * 2.0f - 1.0f;
+        return center + clip * half;
+    }
+
+    WorldBox tile_box(const Camera& camera, std::uint32_t tx, std::uint32_t ty)
+    {
+        const float half_x = camera.half_extent_y * camera.aspect;
+        const float origin_x = static_cast<float>(camera.viewport_x);
+        const float origin_y = static_cast<float>(camera.viewport_y);
+        const float extent_x = static_cast<float>(camera.viewport_width);
+        const float extent_y = static_cast<float>(camera.viewport_height);
+        const float x0 = origin_x + static_cast<float>(tx) * static_cast<float>(k_tile_size);
+        const float y0 = origin_y + static_cast<float>(ty) * static_cast<float>(k_tile_size);
+        const std::uint64_t x1_local = std::min(static_cast<std::uint64_t>(tx + 1) * k_tile_size,
+                                                static_cast<std::uint64_t>(camera.viewport_width));
+        const std::uint64_t y1_local = std::min(static_cast<std::uint64_t>(ty + 1) * k_tile_size,
+                                                static_cast<std::uint64_t>(camera.viewport_height));
+        const float x1 = origin_x + static_cast<float>(x1_local);
+        const float y1 = origin_y + static_cast<float>(y1_local);
+        const float world_x0 = window_to_world(x0, origin_x, extent_x, camera.center_x, half_x);
+        const float world_x1 = window_to_world(x1, origin_x, extent_x, camera.center_x, half_x);
+        const float world_y0 =
+            window_to_world(y0, origin_y, extent_y, camera.center_y, camera.half_extent_y);
+        const float world_y1 =
+            window_to_world(y1, origin_y, extent_y, camera.center_y, camera.half_extent_y);
+        WorldBox box{};
+        box.min_x = std::min(world_x0, world_x1);
+        box.max_x = std::max(world_x0, world_x1);
+        box.min_y = std::min(world_y0, world_y1);
+        box.max_y = std::max(world_y0, world_y1);
+        return box;
+    }
+
+    bool disk_hits(float px, float py, float range, const WorldBox& box)
+    {
+        float dx = 0.0f;
+
+        if (px < box.min_x)
+        {
+            dx = box.min_x - px;
+        }
+        else if (px > box.max_x)
+        {
+            dx = px - box.max_x;
+        }
+
+        float dy = 0.0f;
+
+        if (py < box.min_y)
+        {
+            dy = box.min_y - py;
+        }
+        else if (py > box.max_y)
+        {
+            dy = py - box.max_y;
+        }
+
+        return dx * dx + dy * dy <= range * range;
+    }
+
+    bool point_in_cone(float px, float py, float lx, float ly, float ax, float ay, float cos_outer)
+    {
+        const float vx = px - lx;
+        const float vy = py - ly;
+        const float len2 = vx * vx + vy * vy;
+
+        if (len2 == 0.0f)
+        {
+            return true;
+        }
+
+        const float along = vx * ax + vy * ay;
+
+        if (cos_outer >= 0.0f)
+        {
+            return along >= 0.0f && along * along >= len2 * cos_outer * cos_outer;
+        }
+
+        return along >= 0.0f || along * along <= len2 * cos_outer * cos_outer;
+    }
+
+    bool ray_hits_box(float ox, float oy, float dx, float dy, const WorldBox& box)
+    {
+        float tmin = 0.0f;
+        float tmax = std::numeric_limits<float>::infinity();
+        const float origin[2] = {ox, oy};
+        const float direction[2] = {dx, dy};
+        const float mins[2] = {box.min_x, box.min_y};
+        const float maxs[2] = {box.max_x, box.max_y};
+
+        for (int axis = 0; axis < 2; ++axis)
+        {
+            if (direction[axis] == 0.0f)
+            {
+                if (origin[axis] < mins[axis] || origin[axis] > maxs[axis])
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            float t1 = (mins[axis] - origin[axis]) / direction[axis];
+            float t2 = (maxs[axis] - origin[axis]) / direction[axis];
+
+            if (t1 > t2)
+            {
+                const float swap = t1;
+                t1 = t2;
+                t2 = swap;
+            }
+
+            if (t1 > tmin)
+            {
+                tmin = t1;
+            }
+
+            if (t2 < tmax)
+            {
+                tmax = t2;
+            }
+
+            if (tmin > tmax)
+            {
+                return false;
+            }
+        }
+
+        return tmax >= 0.0f;
+    }
+
+    bool cone_hits(const Light& light, const WorldBox& box)
+    {
+        if (light.outer_angle >= std::numbers::pi_v<float>)
+        {
+            return true;
+        }
+
+        const float len2 =
+            light.direction_x * light.direction_x + light.direction_y * light.direction_y;
+        const float inv = 1.0f / std::sqrt(len2);
+        const float ax = light.direction_x * inv;
+        const float ay = light.direction_y * inv;
+
+        if (light.position_x >= box.min_x && light.position_x <= box.max_x &&
+            light.position_y >= box.min_y && light.position_y <= box.max_y)
+        {
+            return true;
+        }
+
+        const float cosine = std::cos(light.outer_angle);
+        const float corners_x[4] = {box.min_x, box.max_x, box.min_x, box.max_x};
+        const float corners_y[4] = {box.min_y, box.min_y, box.max_y, box.max_y};
+
+        for (int corner = 0; corner < 4; ++corner)
+        {
+            if (point_in_cone(corners_x[corner],
+                              corners_y[corner],
+                              light.position_x,
+                              light.position_y,
+                              ax,
+                              ay,
+                              cosine))
+            {
+                return true;
+            }
+        }
+
+        const float sine = std::sin(light.outer_angle);
+        const float left_x = ax * cosine - ay * sine;
+        const float left_y = ax * sine + ay * cosine;
+        const float right_x = ax * cosine + ay * sine;
+        const float right_y = -ax * sine + ay * cosine;
+        return ray_hits_box(light.position_x, light.position_y, left_x, left_y, box) ||
+               ray_hits_box(light.position_x, light.position_y, right_x, right_y, box);
+    }
+
+    bool light_overlaps(const Light& light, const WorldBox& box)
+    {
+        if (!disk_hits(light.position_x, light.position_y, light.range, box))
+        {
+            return false;
+        }
+
+        if (light.type != ELightType::Spot)
+        {
+            return true;
+        }
+
+        return cone_hits(light, box);
+    }
+
+    struct LightRank
+    {
+        std::uint32_t index;
+        float intensity;
+        std::uint32_t tie;
+    };
+
+    bool brighter_light(const LightRank& left, const LightRank& right)
+    {
+        if (left.intensity != right.intensity)
+        {
+            return left.intensity > right.intensity;
+        }
+
+        if (left.tie != right.tie)
+        {
+            return left.tie < right.tie;
+        }
+
+        return left.index < right.index;
+    }
+
+    std::uint32_t fill_light_tiles(const RenderScene& scene,
+                                   const LightGrid& grid,
+                                   CommandStream& out)
+    {
+        std::uint32_t order[k_max_lights];
+        std::uint32_t order_count = 0;
+
+        for (std::uint32_t i = 0; i < scene.light_count; ++i)
+        {
+            const ELightType type = scene.lights[i].type;
+
+            if (type == ELightType::Point || type == ELightType::Spot)
+            {
+                order[order_count] = i;
+                ++order_count;
+            }
+        }
+
+        std::stable_sort(order,
+                         order + order_count,
+                         [&](std::uint32_t left, std::uint32_t right)
+                         {
+                             const Light& a = scene.lights[left];
+                             const Light& b = scene.lights[right];
+
+                             if (a.tie != b.tie)
+                             {
+                                 return a.tie < b.tie;
+                             }
+
+                             return left < right;
+                         });
+
+        std::uint32_t overlap_n[k_max_lights] = {};
+        std::uint32_t kept_n[k_max_lights] = {};
+        const std::uint32_t tile_count = grid.tiles_x * grid.tiles_y;
+
+        for (std::uint32_t ty = 0; ty < grid.tiles_y; ++ty)
+        {
+            for (std::uint32_t tx = 0; tx < grid.tiles_x; ++tx)
+            {
+                const WorldBox box = tile_box(scene.camera, tx, ty);
+                LightRank ranks[k_max_lights];
+                std::uint32_t rank_count = 0;
+
+                for (std::uint32_t n = 0; n < order_count; ++n)
+                {
+                    const std::uint32_t index = order[n];
+
+                    if (!light_overlaps(scene.lights[index], box))
+                    {
+                        continue;
+                    }
+
+                    ++overlap_n[index];
+                    ranks[rank_count].index = index;
+                    ranks[rank_count].intensity = scene.lights[index].intensity;
+                    ranks[rank_count].tie = scene.lights[index].tie;
+                    ++rank_count;
+                }
+
+                std::stable_sort(ranks, ranks + rank_count, brighter_light);
+                const std::uint32_t kept =
+                    rank_count < k_max_lights_per_tile ? rank_count : k_max_lights_per_tile;
+                std::uint32_t indices[k_max_lights_per_tile] = {};
+
+                for (std::uint32_t slot = 0; slot < kept; ++slot)
+                {
+                    indices[slot] = ranks[slot].index;
+                    ++kept_n[ranks[slot].index];
+                }
+
+                std::stable_sort(indices, indices + kept);
+                LightTile tile{};
+                tile.count = kept;
+
+                for (std::uint32_t slot = 0; slot < kept; ++slot)
+                {
+                    tile.indices[slot] = indices[slot];
+                }
+
+                out.tiles[ty * grid.tiles_x + tx] = tile;
+            }
+        }
+
+        std::uint32_t clipped = 0;
+
+        for (std::uint32_t i = 0; i < scene.light_count; ++i)
+        {
+            if (overlap_n[i] > 0 && kept_n[i] < overlap_n[i])
+            {
+                ++clipped;
+            }
+        }
+
+        out.tiles_x = grid.tiles_x;
+        out.tiles_y = grid.tiles_y;
+        out.tile_count = tile_count;
+        return clipped;
+    }
+
     void write_stream(const RenderScene& scene,
                       const CameraMatrices& matrices,
                       const SpriteOrder* order,
                       const GpuSpriteInstance* scratch,
                       std::uint32_t batch_count,
                       std::uint32_t ranges_used,
+                      const LightGrid& grid,
                       CommandStream& out)
     {
         std::uint32_t cursor = 0;
@@ -509,10 +1022,27 @@ namespace
 
         out.draw_count = batch_count;
         out.instance_count = scene.sprite_count;
+        out.viewport_x = scene.camera.viewport_x;
+        out.viewport_y = scene.camera.viewport_y;
+        out.viewport_width = scene.camera.viewport_width;
+        out.viewport_height = scene.camera.viewport_height;
+        out.lights = scene.lights;
+        out.light_count = scene.light_count;
         out.stats.sprite_count = scene.sprite_count;
         out.stats.batch_count = batch_count;
-        out.stats.clipped_lights = 0;
         out.stats.ranges_used = ranges_used;
+
+        if (grid.active)
+        {
+            out.stats.clipped_lights = fill_light_tiles(scene, grid, out);
+        }
+        else
+        {
+            out.tiles_x = 0;
+            out.tiles_y = 0;
+            out.tile_count = 0;
+            out.stats.clipped_lights = 0;
+        }
     }
 } // namespace
 
@@ -660,7 +1190,22 @@ namespace rf::core
             return EStatus::InvalidArgument;
         }
 
-        write_stream(scene, matrices, store.data, instances.data, batch_count, ranges_used, out);
+        LightGrid grid{};
+        const EStatus lights = prepare_light_grid(scene, out, grid);
+
+        if (lights != EStatus::Ok)
+        {
+            return lights;
+        }
+
+        write_stream(scene,
+                     matrices,
+                     store.data,
+                     instances.data,
+                     batch_count,
+                     ranges_used,
+                     grid,
+                     out);
         return EStatus::Ok;
     }
 } // namespace rf::core

@@ -163,11 +163,24 @@ namespace
         return desc;
     }
 
+    bool channel_off(std::uint8_t got, std::uint8_t want, int tolerance)
+    {
+        const int delta = got > want ? static_cast<int>(got - want) : static_cast<int>(want - got);
+        EXPECT_LE(delta, tolerance);
+        return delta > tolerance;
+    }
+
+    // tolerance is per channel. A .5 unorm boundary may round either way, so
+    // those channels pass 1. Clamps and exact k/255 values pass 0.
     void expect_solid(const std::vector<std::uint8_t>& pixels,
                       std::uint8_t red,
                       std::uint8_t green,
                       std::uint8_t blue,
-                      std::uint8_t alpha)
+                      std::uint8_t alpha,
+                      int red_tolerance = 0,
+                      int green_tolerance = 0,
+                      int blue_tolerance = 0,
+                      int alpha_tolerance = 0)
     {
         if (pixels.size() % 4 != 0)
         {
@@ -177,13 +190,12 @@ namespace
 
         for (std::size_t index = 0; index < pixels.size(); index += 4)
         {
-            EXPECT_EQ(pixels[index], red);
-            EXPECT_EQ(pixels[index + 1], green);
-            EXPECT_EQ(pixels[index + 2], blue);
-            EXPECT_EQ(pixels[index + 3], alpha);
+            const bool red_off = channel_off(pixels[index], red, red_tolerance);
+            const bool green_off = channel_off(pixels[index + 1], green, green_tolerance);
+            const bool blue_off = channel_off(pixels[index + 2], blue, blue_tolerance);
+            const bool alpha_off = channel_off(pixels[index + 3], alpha, alpha_tolerance);
 
-            if (pixels[index] != red || pixels[index + 1] != green || pixels[index + 2] != blue ||
-                pixels[index + 3] != alpha)
+            if (red_off || green_off || blue_off || alpha_off)
             {
                 return;
             }
@@ -499,11 +511,11 @@ TEST_F(ClearGpu, one_pixel_clamps_and_keeps_negative_zero)
     ASSERT_EQ(device_.submit(clear_stream(2.5f / 255.0f, -1.0f, 2.0f, -0.0f)),
               rf::core::EStatus::Ok);
     ASSERT_TRUE(read_pixels(1, 1, pixels));
-    expect_solid(pixels, unorm8(2.5f / 255.0f), 0, 255, 0);
+    expect_solid(pixels, unorm8(2.5f / 255.0f), 0, 255, 0, 1, 0, 0, 0);
 
     ASSERT_EQ(device_.submit(clear_stream(3.5f / 255.0f, 0.5f, 0.0f, 1.0f)), rf::core::EStatus::Ok);
     ASSERT_TRUE(read_pixels(1, 1, pixels));
-    expect_solid(pixels, unorm8(3.5f / 255.0f), unorm8(0.5f), 0, 255);
+    expect_solid(pixels, unorm8(3.5f / 255.0f), unorm8(0.5f), 0, 255, 1, 1, 0, 0);
 }
 
 TEST_F(ClearGpu, default_framebuffer_zero_and_one_are_exact)

@@ -1,6 +1,14 @@
 #include <gtest/gtest.h>
 
+// The Windows SDK header pulls windows.h and redefines APIENTRY. /W4 /WX
+// rejects those warnings. The Khronos header used on other platforms does not.
+#if defined(_MSC_VER)
+#pragma warning(push, 0)
+#endif
 #include <GL/gl.h>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>

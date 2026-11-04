@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numbers>
 #include <rf/ecs/extract.hpp>
 #include <rf/ecs/sprite_renderer.hpp>
 #include <rf/rf.hpp>
@@ -26,6 +27,17 @@ namespace
     constexpr std::uint32_t k_viewport_width = 1920;
     constexpr std::uint32_t k_viewport_height = 1080;
     constexpr std::uint32_t k_material_count = 8;
+    constexpr std::uint32_t k_realistic_materials = 32;
+    constexpr std::uint32_t k_realistic_layers = 8;
+    constexpr std::uint32_t k_realistic_opaque = 16;
+    constexpr std::uint32_t k_realistic_seed = 0x6D2B79F5u;
+
+    enum class EScene : std::uint8_t
+    {
+        Best = 1,
+        Realistic,
+        Both,
+    };
     constexpr std::uint32_t k_point_axis = 8;
     constexpr std::uint32_t k_point_lights = k_point_axis * k_point_axis;
     constexpr std::uint32_t k_sprite_default = 100000;
@@ -49,6 +61,7 @@ namespace
         std::uint32_t submit_warmup = k_warmup_default;
         std::uint32_t submit_samples = k_samples_default;
         std::uint32_t threads = 0;
+        EScene scene = EScene::Both;
         bool threads_set = false;
         bool submit_warmup_set = false;
         bool submit_samples_set = false;
@@ -106,7 +119,8 @@ namespace
     {
         std::fprintf(stderr,
                      "usage: rf_perf [--sprites N] [--warmup N] [--samples N]\n"
-                     "               [--threads N] [--submit-warmup N] [--submit-samples N]\n");
+                     "               [--threads N] [--submit-warmup N] [--submit-samples N]\n"
+                     "               [--scene best|realistic|both]\n");
     }
 
     bool parse_u32(const char* text, std::uint32_t& out)
@@ -202,6 +216,38 @@ namespace
                 }
 
                 options.threads_set = true;
+                continue;
+            }
+
+            if (std::strcmp(arg, "--scene") == 0)
+            {
+                if (index + 1 >= argc)
+                {
+                    print_usage();
+                    return false;
+                }
+
+                ++index;
+                const char* name = argv[index];
+
+                if (std::strcmp(name, "best") == 0)
+                {
+                    options.scene = EScene::Best;
+                }
+                else if (std::strcmp(name, "realistic") == 0)
+                {
+                    options.scene = EScene::Realistic;
+                }
+                else if (std::strcmp(name, "both") == 0)
+                {
+                    options.scene = EScene::Both;
+                }
+                else
+                {
+                    print_usage();
+                    return false;
+                }
+
                 continue;
             }
 
@@ -379,6 +425,132 @@ namespace
         return sprite;
     }
 
+    struct Rng
+    {
+        std::uint32_t state;
+
+        std::uint32_t next()
+        {
+            std::uint32_t x = state;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            state = x;
+            return x;
+        }
+    };
+
+    const char* scene_name(EScene scene)
+    {
+        if (scene == EScene::Realistic)
+        {
+            return "realistic";
+        }
+
+        return "best";
+    }
+
+    std::uint32_t scene_materials(EScene scene)
+    {
+        if (scene == EScene::Realistic)
+        {
+            return k_realistic_materials;
+        }
+
+        return k_material_count;
+    }
+
+    std::uint32_t scene_pipelines(EScene scene)
+    {
+        if (scene == EScene::Realistic)
+        {
+            return 2u;
+        }
+
+        return 1u;
+    }
+
+    std::uint32_t scene_layers(EScene scene)
+    {
+        if (scene == EScene::Realistic)
+        {
+            return k_realistic_layers;
+        }
+
+        return 1u;
+    }
+
+    std::uint32_t scene_draw_capacity(EScene scene, std::uint32_t sprites)
+    {
+        if (scene != EScene::Realistic)
+        {
+            return k_material_count;
+        }
+
+        const std::uint32_t pairs = k_realistic_layers * k_realistic_materials;
+
+        if (sprites < pairs)
+        {
+            return sprites;
+        }
+
+        return pairs;
+    }
+
+    void shuffle_sprites(std::vector<rf::ecs::SpriteRenderer>& sprites, Rng& rng)
+    {
+        const std::uint32_t count = static_cast<std::uint32_t>(sprites.size());
+
+        for (std::uint32_t index = count; index > 1u; --index)
+        {
+            const std::uint32_t slot = rng.next() % index;
+            rf::ecs::SpriteRenderer swapped = sprites[index - 1u];
+            sprites[index - 1u] = sprites[slot];
+            sprites[slot] = swapped;
+        }
+    }
+
+    std::uint32_t build_realistic(std::vector<rf::ecs::SpriteRenderer>& sprites,
+                                  std::uint32_t count)
+    {
+        sprites.resize(count);
+        Rng rng{k_realistic_seed};
+        bool seen[k_realistic_layers][k_realistic_materials] = {};
+        std::uint32_t batches = 0;
+        const float radians_per_degree = std::numbers::pi_v<float> / 180.0f;
+
+        for (std::uint32_t index = 0; index < count; ++index)
+        {
+            rf::ecs::SpriteRenderer sprite = sprite_at(index, count);
+            const std::uint32_t material = rng.next() % k_realistic_materials;
+            const std::uint32_t layer = rng.next() % k_realistic_layers;
+            const std::uint32_t word = rng.next();
+            sprite.material = rf::core::MaterialHandle{material, 1u};
+            sprite.layer = layer;
+
+            if ((word & 1u) == 0u)
+            {
+                sprite.rotation = 0.0f;
+            }
+            else
+            {
+                const std::uint32_t degrees = (word % 359u) + 1u;
+                sprite.rotation = static_cast<float>(degrees) * radians_per_degree;
+            }
+
+            if (!seen[layer][material])
+            {
+                seen[layer][material] = true;
+                ++batches;
+            }
+
+            sprites[index] = sprite;
+        }
+
+        shuffle_sprites(sprites, rng);
+        return batches;
+    }
+
     rf::core::Light directional_light()
     {
         rf::core::Light light{};
@@ -413,21 +585,27 @@ namespace
         return light;
     }
 
-    bool fill_scene_tables(Storage& storage)
+    bool fill_scene_tables(Storage& storage, EScene scene)
     {
-        rf::core::MaterialDesc source[k_material_count]{};
-        rf::core::MaterialHandle handles[k_material_count]{};
+        const std::uint32_t material_count = scene_materials(scene);
+        rf::core::MaterialDesc source[k_realistic_materials]{};
+        rf::core::MaterialHandle handles[k_realistic_materials]{};
 
-        for (std::uint32_t index = 0; index < k_material_count; ++index)
+        for (std::uint32_t index = 0; index < material_count; ++index)
         {
             source[index].albedo = rf::core::TextureHandle{index, 1u};
-            source[index].normal = rf::core::TextureHandle{k_material_count + index, 1u};
+            source[index].normal = rf::core::TextureHandle{material_count + index, 1u};
             source[index].blend = rf::core::EBlendMode::Opaque;
             source[index].alpha_cutoff = 0.0f;
+
+            if (scene == EScene::Realistic && index >= k_realistic_opaque)
+            {
+                source[index].blend = rf::core::EBlendMode::Alpha;
+            }
         }
 
         const rf::core::EStatus materials =
-            rf::core::fill_materials(storage.scene, source, k_material_count, handles);
+            rf::core::fill_materials(storage.scene, source, material_count, handles);
 
         if (materials != rf::core::EStatus::Ok)
         {
@@ -446,12 +624,14 @@ namespace
         return true;
     }
 
-    bool prepare_storage(Storage& storage, std::uint32_t sprite_count)
+    bool prepare_storage(Storage& storage, std::uint32_t sprite_count, EScene scene)
     {
+        const std::uint32_t material_count = scene_materials(scene);
+        const std::uint32_t draw_capacity = scene_draw_capacity(scene, sprite_count);
         storage.sprites.resize(sprite_count);
-        storage.materials.resize(k_material_count);
+        storage.materials.resize(material_count);
         storage.lights.resize(static_cast<std::size_t>(k_point_lights) + 1u);
-        storage.draws.resize(k_material_count);
+        storage.draws.resize(draw_capacity);
         storage.instances.resize(sprite_count);
         storage.tiles.resize(k_tile_count);
 
@@ -462,12 +642,12 @@ namespace
         storage.scene.sprite_capacity = sprite_count;
         storage.scene.materials = storage.materials.data();
         storage.scene.material_count = 0;
-        storage.scene.material_capacity = k_material_count;
+        storage.scene.material_capacity = material_count;
         storage.scene.lights = storage.lights.data();
         storage.scene.light_count = 0;
         storage.scene.light_capacity = static_cast<std::uint32_t>(storage.lights.size());
 
-        if (!fill_scene_tables(storage))
+        if (!fill_scene_tables(storage, scene))
         {
             return false;
         }
@@ -480,11 +660,32 @@ namespace
         storage.stream.tiles = storage.tiles.data();
         storage.stream.tile_capacity = static_cast<std::uint32_t>(storage.tiles.size());
         storage.stream.materials = storage.materials.data();
-        storage.stream.material_count = k_material_count;
+        storage.stream.material_count = storage.scene.material_count;
         return true;
     }
 
-    bool fill_world(ecs::World& world, std::uint32_t count)
+    bool add_sprite(ecs::World& world, const rf::ecs::SpriteRenderer& sprite)
+    {
+        const ecs::Entity entity = world.create();
+
+        if (entity.is_null())
+        {
+            std::fprintf(stderr, "rf_perf: world.create failed\n");
+            return false;
+        }
+
+        const ecs::EStatus added = world.add<rf::ecs::SpriteRenderer>(entity, sprite);
+
+        if (added != ecs::EStatus::Ok)
+        {
+            std::fprintf(stderr, "rf_perf: world.add failed\n");
+            return false;
+        }
+
+        return true;
+    }
+
+    bool fill_world(ecs::World& world, std::uint32_t count, EScene scene, std::uint32_t& expected)
     {
         const ecs::EStatus registered = world.register_component<rf::ecs::SpriteRenderer>();
 
@@ -502,22 +703,28 @@ namespace
             return false;
         }
 
-        for (std::uint32_t index = 0; index < count; ++index)
+        if (scene == EScene::Realistic)
         {
-            const ecs::Entity entity = world.create();
+            std::vector<rf::ecs::SpriteRenderer> sprites;
+            expected = build_realistic(sprites, count);
 
-            if (entity.is_null())
+            for (const rf::ecs::SpriteRenderer& sprite : sprites)
             {
-                std::fprintf(stderr, "rf_perf: world.create failed\n");
-                return false;
+                if (!add_sprite(world, sprite))
+                {
+                    return false;
+                }
             }
 
-            const ecs::EStatus added =
-                world.add<rf::ecs::SpriteRenderer>(entity, sprite_at(index, count));
+            return true;
+        }
 
-            if (added != ecs::EStatus::Ok)
+        expected = expected_draws(count);
+
+        for (std::uint32_t index = 0; index < count; ++index)
+        {
+            if (!add_sprite(world, sprite_at(index, count)))
             {
-                std::fprintf(stderr, "rf_perf: world.add failed\n");
                 return false;
             }
         }
@@ -537,6 +744,7 @@ namespace
                        std::uint32_t threads,
                        std::uint64_t expect_hash,
                        bool check_hash,
+                       std::uint32_t expect_draws,
                        const Capacities& capacities)
     {
         rf::core::BuildDesc desc{};
@@ -558,8 +766,7 @@ namespace
             return false;
         }
 
-        if (stream.draw_count != expected_draws(scene.sprite_count) ||
-            stream.stats.batch_count != stream.draw_count ||
+        if (stream.draw_count != expect_draws || stream.stats.batch_count != stream.draw_count ||
             stream.stats.sprite_count != scene.sprite_count)
         {
             std::fprintf(stderr,
@@ -669,12 +876,13 @@ namespace
                      std::uint32_t warmup,
                      std::uint32_t samples,
                      std::uint64_t expect_hash,
+                     std::uint32_t expect_draws,
                      const Capacities& capacities,
                      Timing& timing)
     {
         for (std::uint32_t index = 0; index < warmup; ++index)
         {
-            if (!build_checked(scene, stream, threads, expect_hash, true, capacities))
+            if (!build_checked(scene, stream, threads, expect_hash, true, expect_draws, capacities))
             {
                 return false;
             }
@@ -699,8 +907,7 @@ namespace
                 return false;
             }
 
-            if (!capacities_match(stream, capacities) ||
-                stream.draw_count != expected_draws(scene.sprite_count) ||
+            if (!capacities_match(stream, capacities) || stream.draw_count != expect_draws ||
                 stream.stats.ranges_used != expected_ranges(threads, scene.sprite_count) ||
                 stream.command_hash() != expect_hash)
             {
@@ -744,12 +951,12 @@ namespace
         return true;
     }
 
-    bool create_textures(rf::gl::GlDevice& device)
+    bool create_textures(rf::gl::GlDevice& device, std::uint32_t material_count)
     {
         const std::uint8_t white[4] = {255, 255, 255, 255};
         const std::uint8_t flat_normal[4] = {128, 128, 255, 255};
 
-        for (std::uint32_t index = 0; index < k_material_count; ++index)
+        for (std::uint32_t index = 0; index < material_count; ++index)
         {
             rf::core::TextureDesc desc{};
             desc.width = 1;
@@ -770,7 +977,7 @@ namespace
             }
         }
 
-        for (std::uint32_t index = 0; index < k_material_count; ++index)
+        for (std::uint32_t index = 0; index < material_count; ++index)
         {
             rf::core::TextureDesc desc{};
             desc.width = 1;
@@ -779,7 +986,7 @@ namespace
             rf::core::TextureHandle handle{};
             const rf::core::EStatus status = device.create_texture(desc, handle);
 
-            if (status != rf::core::EStatus::Ok || handle.index != k_material_count + index ||
+            if (status != rf::core::EStatus::Ok || handle.index != material_count + index ||
                 handle.generation != 1u)
             {
                 std::fprintf(stderr, "rf_perf: normal texture %s\n", status_name(status));
@@ -812,6 +1019,7 @@ namespace
     }
 
     bool time_submit(rf::core::CommandStream& stream,
+                     EScene scene,
                      std::uint32_t sprites,
                      std::uint32_t warmup,
                      std::uint32_t samples,
@@ -856,13 +1064,15 @@ namespace
         const auto* renderer_text = reinterpret_cast<const char*>(rf::gl::glGetString(k_renderer));
         copy_text(renderer, renderer_size, renderer_text);
 
+        const std::uint32_t material_count = scene_materials(scene);
+        const std::uint32_t pipelines = scene_pipelines(scene);
         rf::gl::GlDevice device;
         rf::gl::GlDeviceDesc device_desc{};
         device_desc.frames_in_flight = 2;
         device_desc.instance_capacity = sprites;
-        device_desc.texture_capacity = k_material_count * 2u;
+        device_desc.texture_capacity = material_count * 2u;
         device_desc.buffer_capacity = 1;
-        device_desc.pipeline_capacity = 1;
+        device_desc.pipeline_capacity = pipelines;
         const rf::core::EStatus inited = device.init(device_desc);
 
         if (inited != rf::core::EStatus::Ok)
@@ -871,7 +1081,7 @@ namespace
             return false;
         }
 
-        if (!create_textures(device))
+        if (!create_textures(device, material_count))
         {
             return false;
         }
@@ -886,6 +1096,19 @@ namespace
         {
             std::fprintf(stderr, "rf_perf: pipeline %s\n", status_name(pipeline_status));
             return false;
+        }
+
+        if (pipelines > 1u)
+        {
+            pipeline_desc.blend = rf::core::EBlendMode::Alpha;
+            const rf::core::EStatus alpha_status = device.create_pipeline(pipeline_desc, pipeline);
+
+            if (alpha_status != rf::core::EStatus::Ok || pipeline.index != 1u ||
+                pipeline.generation != 1u)
+            {
+                std::fprintf(stderr, "rf_perf: pipeline %s\n", status_name(alpha_status));
+                return false;
+            }
         }
 
         const rf::core::EStatus begun = device.begin_frame(0);
@@ -1041,12 +1264,28 @@ namespace
         return static_cast<std::uint32_t>(cores);
     }
 
-    int run(const Options& options)
+    bool time_one_build(const rf::core::RenderScene& scene,
+                        rf::core::CommandStream& stream,
+                        std::uint32_t threads,
+                        const Options& options,
+                        std::uint64_t hash,
+                        std::uint32_t expect_draws,
+                        const Capacities& capacities,
+                        Timing& timing)
     {
-        const unsigned cores = machine_cores();
-        const std::uint32_t threads =
-            options.threads_set ? options.threads : default_threads(cores);
+        return time_builds(scene,
+                           stream,
+                           threads,
+                           options.warmup,
+                           options.samples,
+                           hash,
+                           expect_draws,
+                           capacities,
+                           timing);
+    }
 
+    int run_scene(const Options& options, EScene scene, unsigned cores, std::uint32_t threads)
+    {
         if (options.sprites > std::numeric_limits<std::uint32_t>::max() - 1u)
         {
             std::fprintf(stderr, "rf_perf: sprite count does not fit the world\n");
@@ -1055,7 +1294,7 @@ namespace
 
         Storage storage;
 
-        if (!prepare_storage(storage, options.sprites))
+        if (!prepare_storage(storage, options.sprites, scene))
         {
             return 1;
         }
@@ -1064,8 +1303,9 @@ namespace
         config.thread_count = 1;
         config.max_entities = options.sprites + 1u;
         ecs::World world(config);
+        std::uint32_t expect_draws = 0;
 
-        if (!fill_world(world, options.sprites))
+        if (!fill_world(world, options.sprites, scene, expect_draws))
         {
             return 1;
         }
@@ -1082,7 +1322,7 @@ namespace
                                     storage.stream.instance_capacity,
                                     storage.stream.tile_capacity};
 
-        if (!build_checked(storage.scene, storage.stream, 1u, 0, false, capacities))
+        if (!build_checked(storage.scene, storage.stream, 1u, 0, false, expect_draws, capacities))
         {
             return 1;
         }
@@ -1092,22 +1332,40 @@ namespace
         const std::uint32_t clipped = storage.stream.stats.clipped_lights;
         const std::uint32_t ranges_1 = storage.stream.stats.ranges_used;
 
-        if (!build_checked(storage.scene, storage.stream, threads, hash, true, capacities))
+        if (!build_checked(storage.scene,
+                           storage.stream,
+                           threads,
+                           hash,
+                           true,
+                           expect_draws,
+                           capacities))
         {
             return 1;
         }
 
         const std::uint32_t ranges_n = storage.stream.stats.ranges_used;
-        const bool time_eight = threads != 8u;
-        std::uint32_t ranges_8 = 0;
+        std::uint32_t ranges_4 = ranges_n;
+        std::uint32_t ranges_8 = ranges_n;
 
-        if (time_eight)
+        if (threads != 4u &&
+            !build_checked(storage.scene, storage.stream, 4u, hash, true, expect_draws, capacities))
         {
-            if (!build_checked(storage.scene, storage.stream, 8u, hash, true, capacities))
-            {
-                return 1;
-            }
+            return 1;
+        }
 
+        if (threads != 4u)
+        {
+            ranges_4 = storage.stream.stats.ranges_used;
+        }
+
+        if (threads != 8u &&
+            !build_checked(storage.scene, storage.stream, 8u, hash, true, expect_draws, capacities))
+        {
+            return 1;
+        }
+
+        if (threads != 8u)
+        {
             ranges_8 = storage.stream.stats.ranges_used;
         }
 
@@ -1125,47 +1383,61 @@ namespace
 
         Timing build_1{};
 
-        if (!time_builds(storage.scene,
-                         storage.stream,
-                         1u,
-                         options.warmup,
-                         options.samples,
-                         hash,
-                         capacities,
-                         build_1))
+        if (!time_one_build(storage.scene,
+                            storage.stream,
+                            1u,
+                            options,
+                            hash,
+                            expect_draws,
+                            capacities,
+                            build_1))
         {
             return 1;
         }
 
         Timing build_n{};
 
-        if (!time_builds(storage.scene,
-                         storage.stream,
-                         threads,
-                         options.warmup,
-                         options.samples,
-                         hash,
-                         capacities,
-                         build_n))
+        if (!time_one_build(storage.scene,
+                            storage.stream,
+                            threads,
+                            options,
+                            hash,
+                            expect_draws,
+                            capacities,
+                            build_n))
         {
             return 1;
         }
 
-        Timing build_8{};
+        Timing build_4 = build_n;
 
-        if (time_eight && !time_builds(storage.scene,
-                                       storage.stream,
-                                       8u,
-                                       options.warmup,
-                                       options.samples,
-                                       hash,
-                                       capacities,
-                                       build_8))
+        if (threads != 4u && !time_one_build(storage.scene,
+                                             storage.stream,
+                                             4u,
+                                             options,
+                                             hash,
+                                             expect_draws,
+                                             capacities,
+                                             build_4))
         {
             return 1;
         }
 
-        if (!build_checked(storage.scene, storage.stream, 1u, hash, true, capacities))
+        Timing build_8 = build_n;
+
+        if (threads != 8u && !time_one_build(storage.scene,
+                                             storage.stream,
+                                             8u,
+                                             options,
+                                             hash,
+                                             expect_draws,
+                                             capacities,
+                                             build_8))
+        {
+            return 1;
+        }
+
+        if (!build_checked(storage.scene, storage.stream, 1u, hash, true, expect_draws, capacities))
         {
             return 1;
         }
@@ -1181,6 +1453,7 @@ namespace
             storage.stream.material_count = storage.scene.material_count;
 
             if (!time_submit(storage.stream,
+                             scene,
                              options.sprites,
                              options.submit_warmup,
                              options.submit_samples,
@@ -1209,11 +1482,14 @@ namespace
         const int gpu_budget_applies = submit_ran && !llvmpipe ? 1 : 0;
 
         std::printf("rf_perf\n");
+        std::printf("scene %s\n", scene_name(scene));
         std::printf("host %s\n", host);
         std::printf("cpu_count %u\n", cores);
         std::printf("cpu_model %s\n", cpu_model);
         std::printf("sprites %u\n", options.sprites);
-        std::printf("materials %u\n", k_material_count);
+        std::printf("materials %u\n", scene_materials(scene));
+        std::printf("pipelines %u\n", scene_pipelines(scene));
+        std::printf("layers %u\n", scene_layers(scene));
         std::printf("point_lights %u\n", k_point_lights);
         std::printf("directional_lights 1\n");
         std::printf("viewport %u %u\n", k_viewport_width, k_viewport_height);
@@ -1224,25 +1500,18 @@ namespace
         std::printf("draw_count %u\n", draw_count);
         std::printf("clipped_lights %u\n", clipped);
         std::printf("ranges_used_1 %u\n", ranges_1);
+        std::printf("ranges_used_4 %u\n", ranges_4);
+        std::printf("ranges_used_8 %u\n", ranges_8);
         std::printf("ranges_used_n %u\n", ranges_n);
-
-        if (time_eight)
-        {
-            std::printf("ranges_used_8 %u\n", ranges_8);
-        }
-
         std::printf("command_hash %016llx\n", static_cast<unsigned long long>(hash));
         std::printf("hash_match 1\n");
         std::printf("capacity_stable 1\n");
         print_ms("extract_median_ms", "extract_p95_ms", extract_timing);
         print_ms("build_1_median_ms", "build_1_p95_ms", build_1);
+        print_ms("build_4_median_ms", "build_4_p95_ms", build_4);
+        print_ms("build_8_median_ms", "build_8_p95_ms", build_8);
         std::printf("build_n_threads %u\n", threads);
         print_ms("build_n_median_ms", "build_n_p95_ms", build_n);
-
-        if (time_eight)
-        {
-            print_ms("build_8_median_ms", "build_8_p95_ms", build_8);
-        }
 
         if (!display_available())
         {
@@ -1275,5 +1544,24 @@ int main(int argc, char** argv)
         return 2;
     }
 
-    return run(options);
+    const unsigned cores = machine_cores();
+    const std::uint32_t threads = options.threads_set ? options.threads : default_threads(cores);
+    int status = 0;
+
+    if (options.scene == EScene::Best || options.scene == EScene::Both)
+    {
+        status |= run_scene(options, EScene::Best, cores, threads);
+    }
+
+    if (options.scene == EScene::Realistic || options.scene == EScene::Both)
+    {
+        status |= run_scene(options, EScene::Realistic, cores, threads);
+    }
+
+    if (options.scene == EScene::Both && status == 0)
+    {
+        std::printf("scenes_reported best realistic\n");
+    }
+
+    return status == 0 ? 0 : 1;
 }

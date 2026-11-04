@@ -141,6 +141,7 @@ if(RF_BUILD_PERF)
     target_link_libraries(rf_perf PRIVATE Rendering.ECS Rendering.Backend.OpenGL rf_warnings)
     target_include_directories(rf_perf PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gl")
     target_compile_features(rf_perf PRIVATE cxx_std_20)
+    rf_msvc_no_exceptions(rf_perf)
 endif()
 
 option(RF_BUILD_TESTS "Build unit tests" ${PROJECT_IS_TOP_LEVEL})

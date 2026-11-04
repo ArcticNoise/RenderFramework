@@ -516,9 +516,21 @@ TEST(LightTile, two_builds_match_at_one_thread_and_at_n_threads)
     {
         rf::core::RenderScene scene{};
         scene.camera = view_camera(256, 128, 2.0f);
-        scene.sprites = sprites.data();
-        scene.sprite_count = static_cast<std::uint32_t>(sprites.size());
-        scene.sprite_capacity = scene.sprite_count;
+        std::vector<rf::core::SpritePosition> positions(sprites.size());
+        std::vector<rf::core::SpriteSize> sizes(sprites.size());
+        std::vector<rf::core::SpriteRotation> rotations(sprites.size());
+        std::vector<rf::core::SpriteUv> uvs(sprites.size());
+        std::vector<rf::core::SpriteColor> colors(sprites.size());
+        std::vector<rf::core::SpriteBatchKey> keys(sprites.size());
+        scene.positions = positions.data();
+        scene.sizes = sizes.data();
+        scene.rotations = rotations.data();
+        scene.uvs = uvs.data();
+        scene.colors = colors.data();
+        scene.batch_keys = keys.data();
+        scene.sprite_capacity = static_cast<std::uint32_t>(sprites.size());
+        ASSERT_EQ(rf::core::fill_sprites(scene, sprites.data(), scene.sprite_capacity),
+                  rf::core::EStatus::Ok);
         scene.materials = &material;
         scene.material_count = 1;
         scene.material_capacity = 1;

@@ -82,7 +82,12 @@ namespace
 
     struct Storage
     {
-        std::vector<rf::core::SpriteInstance> sprites;
+        std::vector<rf::core::SpritePosition> positions;
+        std::vector<rf::core::SpriteSize> sizes;
+        std::vector<rf::core::SpriteRotation> rotations;
+        std::vector<rf::core::SpriteUv> uvs;
+        std::vector<rf::core::SpriteColor> colors;
+        std::vector<rf::core::SpriteBatchKey> batch_keys;
         std::vector<rf::core::MaterialDesc> materials;
         std::vector<rf::core::Light> lights;
         std::vector<rf::core::DrawSpritesCommand> draws;
@@ -628,7 +633,12 @@ namespace
     {
         const std::uint32_t material_count = scene_materials(scene);
         const std::uint32_t draw_capacity = scene_draw_capacity(scene, sprite_count);
-        storage.sprites.resize(sprite_count);
+        storage.positions.resize(sprite_count);
+        storage.sizes.resize(sprite_count);
+        storage.rotations.resize(sprite_count);
+        storage.uvs.resize(sprite_count);
+        storage.colors.resize(sprite_count);
+        storage.batch_keys.resize(sprite_count);
         storage.materials.resize(material_count);
         storage.lights.resize(static_cast<std::size_t>(k_point_lights) + 1u);
         storage.draws.resize(draw_capacity);
@@ -637,7 +647,12 @@ namespace
 
         storage.scene = {};
         write_camera(storage.scene.camera);
-        storage.scene.sprites = storage.sprites.empty() ? nullptr : storage.sprites.data();
+        storage.scene.positions = storage.positions.empty() ? nullptr : storage.positions.data();
+        storage.scene.sizes = storage.sizes.empty() ? nullptr : storage.sizes.data();
+        storage.scene.rotations = storage.rotations.empty() ? nullptr : storage.rotations.data();
+        storage.scene.uvs = storage.uvs.empty() ? nullptr : storage.uvs.data();
+        storage.scene.colors = storage.colors.empty() ? nullptr : storage.colors.data();
+        storage.scene.batch_keys = storage.batch_keys.empty() ? nullptr : storage.batch_keys.data();
         storage.scene.sprite_count = 0;
         storage.scene.sprite_capacity = sprite_count;
         storage.scene.materials = storage.materials.data();

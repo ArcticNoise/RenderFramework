@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <rf/rf.hpp>
@@ -14,6 +16,18 @@ static_assert(std::is_trivially_copyable_v<rf::core::MaterialDesc>);
 static_assert(std::is_trivially_destructible_v<rf::core::MaterialDesc>);
 static_assert(std::is_trivially_copyable_v<rf::core::SpriteInstance>);
 static_assert(std::is_trivially_destructible_v<rf::core::SpriteInstance>);
+static_assert(std::is_trivially_copyable_v<rf::core::SpritePosition>);
+static_assert(std::is_trivially_destructible_v<rf::core::SpritePosition>);
+static_assert(std::is_trivially_copyable_v<rf::core::SpriteSize>);
+static_assert(std::is_trivially_destructible_v<rf::core::SpriteSize>);
+static_assert(std::is_trivially_copyable_v<rf::core::SpriteRotation>);
+static_assert(std::is_trivially_destructible_v<rf::core::SpriteRotation>);
+static_assert(std::is_trivially_copyable_v<rf::core::SpriteUv>);
+static_assert(std::is_trivially_destructible_v<rf::core::SpriteUv>);
+static_assert(std::is_trivially_copyable_v<rf::core::SpriteColor>);
+static_assert(std::is_trivially_destructible_v<rf::core::SpriteColor>);
+static_assert(std::is_trivially_copyable_v<rf::core::SpriteBatchKey>);
+static_assert(std::is_trivially_destructible_v<rf::core::SpriteBatchKey>);
 static_assert(std::is_trivially_copyable_v<rf::core::RenderScene>);
 static_assert(std::is_trivially_destructible_v<rf::core::RenderScene>);
 
@@ -118,26 +132,59 @@ namespace
         return sprite;
     }
 
-    void expect_same_sprite(const rf::core::SpriteInstance& actual,
-                            const rf::core::SpriteInstance& expected)
+    template <std::size_t N>
+    struct Columns
     {
-        EXPECT_EQ(actual.x, expected.x);
-        EXPECT_EQ(actual.y, expected.y);
-        EXPECT_EQ(actual.rotation, expected.rotation);
-        EXPECT_EQ(actual.scale_x, expected.scale_x);
-        EXPECT_EQ(actual.scale_y, expected.scale_y);
-        EXPECT_EQ(actual.width, expected.width);
-        EXPECT_EQ(actual.height, expected.height);
-        EXPECT_EQ(actual.layer, expected.layer);
-        EXPECT_EQ(actual.material, expected.material);
-        EXPECT_EQ(actual.entity_index, expected.entity_index);
-        EXPECT_EQ(actual.entity_generation, expected.entity_generation);
+        rf::core::SpritePosition positions[N]{};
+        rf::core::SpriteSize sizes[N]{};
+        rf::core::SpriteRotation rotations[N]{};
+        rf::core::SpriteUv uvs[N]{};
+        rf::core::SpriteColor colors[N]{};
+        rf::core::SpriteBatchKey keys[N]{};
 
-        for (std::uint32_t i = 0; i < 4; ++i)
+        void bind(rf::core::RenderScene& scene, std::uint32_t capacity)
         {
-            EXPECT_EQ(actual.uv_rect[i], expected.uv_rect[i]);
-            EXPECT_EQ(actual.color[i], expected.color[i]);
+            scene.positions = positions;
+            scene.sizes = sizes;
+            scene.rotations = rotations;
+            scene.uvs = uvs;
+            scene.colors = colors;
+            scene.batch_keys = keys;
+            scene.sprite_capacity = capacity;
         }
+    };
+
+    void expect_filled(const rf::core::RenderScene& scene,
+                       std::uint32_t index,
+                       const rf::core::SpriteInstance& expected)
+    {
+        EXPECT_EQ(scene.positions[index].x, expected.x);
+        EXPECT_EQ(scene.positions[index].y, expected.y);
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(scene.rotations[index].angle),
+                  std::bit_cast<std::uint32_t>(expected.rotation));
+        rf::core::SpriteRotation rotation{};
+        rf::core::store_sprite_rotation(expected.rotation, rotation);
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(scene.rotations[index].cos_angle),
+                  std::bit_cast<std::uint32_t>(rotation.cos_angle));
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(scene.rotations[index].sin_angle),
+                  std::bit_cast<std::uint32_t>(rotation.sin_angle));
+        EXPECT_EQ(scene.sizes[index].scale_x, expected.scale_x);
+        EXPECT_EQ(scene.sizes[index].scale_y, expected.scale_y);
+        EXPECT_EQ(scene.sizes[index].width, expected.width);
+        EXPECT_EQ(scene.sizes[index].height, expected.height);
+        EXPECT_EQ(scene.uvs[index].u0, expected.uv_rect[0]);
+        EXPECT_EQ(scene.uvs[index].v0, expected.uv_rect[1]);
+        EXPECT_EQ(scene.uvs[index].u1, expected.uv_rect[2]);
+        EXPECT_EQ(scene.uvs[index].v1, expected.uv_rect[3]);
+        EXPECT_EQ(scene.colors[index].r, expected.color[0]);
+        EXPECT_EQ(scene.colors[index].g, expected.color[1]);
+        EXPECT_EQ(scene.colors[index].b, expected.color[2]);
+        EXPECT_EQ(scene.colors[index].a, expected.color[3]);
+        EXPECT_EQ(scene.batch_keys[index].layer, expected.layer);
+        EXPECT_EQ(scene.batch_keys[index].material_index, expected.material.index);
+        EXPECT_EQ(scene.batch_keys[index].material_generation, expected.material.generation);
+        EXPECT_EQ(scene.batch_keys[index].entity_index, expected.entity_index);
+        EXPECT_EQ(scene.batch_keys[index].entity_generation, expected.entity_generation);
     }
 } // namespace
 
@@ -197,7 +244,12 @@ TEST(RenderScene, default_is_empty_storage)
 {
     constexpr rf::core::RenderScene scene{};
 
-    EXPECT_EQ(scene.sprites, nullptr);
+    EXPECT_EQ(scene.positions, nullptr);
+    EXPECT_EQ(scene.sizes, nullptr);
+    EXPECT_EQ(scene.rotations, nullptr);
+    EXPECT_EQ(scene.uvs, nullptr);
+    EXPECT_EQ(scene.colors, nullptr);
+    EXPECT_EQ(scene.batch_keys, nullptr);
     EXPECT_EQ(scene.sprite_count, 0u);
     EXPECT_EQ(scene.sprite_capacity, 0u);
     EXPECT_EQ(scene.materials, nullptr);
@@ -473,7 +525,7 @@ TEST(FillSprites, capacity_zero_rejects_the_first_sprite)
     EXPECT_EQ(rf::core::fill_sprites(scene, &sprite, 1), rf::core::EStatus::OutOfCapacity);
     EXPECT_EQ(scene.sprite_count, 0u);
     EXPECT_EQ(scene.sprite_capacity, 0u);
-    EXPECT_EQ(scene.sprites, nullptr);
+    EXPECT_EQ(scene.positions, nullptr);
 
     EXPECT_EQ(rf::core::fill_sprites(scene, nullptr, 1), rf::core::EStatus::OutOfCapacity);
     EXPECT_EQ(scene.sprite_count, 0u);
@@ -481,31 +533,37 @@ TEST(FillSprites, capacity_zero_rejects_the_first_sprite)
 
 TEST(FillSprites, null_arguments_are_invalid)
 {
-    rf::core::SpriteInstance storage = sprite_with_marker(3);
+    Columns<1> columns{};
     const rf::core::SpriteInstance source = sprite_with_marker(1);
     rf::core::RenderScene scene{};
-    scene.sprites = &storage;
+    columns.bind(scene, 4);
+    columns.positions[0].x = 3.0f;
     scene.sprite_count = 2;
-    scene.sprite_capacity = 4;
 
     EXPECT_EQ(rf::core::fill_sprites(scene, nullptr, 1), rf::core::EStatus::InvalidArgument);
     EXPECT_EQ(scene.sprite_count, 2u);
-    expect_same_sprite(storage, sprite_with_marker(3));
+    EXPECT_EQ(columns.positions[0].x, 3.0f);
 
-    scene.sprites = nullptr;
+    scene.positions = nullptr;
 
     EXPECT_EQ(rf::core::fill_sprites(scene, &source, 1), rf::core::EStatus::InvalidArgument);
     EXPECT_EQ(scene.sprite_count, 2u);
-    EXPECT_EQ(scene.sprites, nullptr);
+    EXPECT_EQ(scene.positions, nullptr);
+
+    columns.bind(scene, 4);
+    scene.sprite_count = 0;
+    scene.sizes = nullptr;
+
+    EXPECT_EQ(rf::core::fill_sprites(scene, &source, 1), rf::core::EStatus::InvalidArgument);
+    EXPECT_EQ(scene.sprite_count, 0u);
 }
 
 TEST(FillSprites, one_and_many_fill_caller_storage)
 {
     constexpr std::uint32_t many = 8;
-    std::array<rf::core::SpriteInstance, many> storage{};
+    Columns<many> columns{};
     rf::core::RenderScene scene{};
-    scene.sprites = storage.data();
-    scene.sprite_capacity = many;
+    columns.bind(scene, many);
     scene.sprite_count = 5;
 
     rf::core::SpriteInstance one{};
@@ -537,12 +595,12 @@ TEST(FillSprites, one_and_many_fill_caller_storage)
     EXPECT_EQ(after_one, before_one);
     EXPECT_EQ(scene.sprite_count, 1u);
     EXPECT_EQ(scene.sprite_capacity, many);
-    EXPECT_EQ(scene.sprites, storage.data());
+    EXPECT_EQ(scene.positions, columns.positions);
     EXPECT_EQ(scene.material_count, 0u);
     EXPECT_EQ(scene.materials, nullptr);
-    expect_same_sprite(storage[0], one);
-    EXPECT_TRUE(std::signbit(storage[0].x));
-    EXPECT_EQ(storage[1].layer, 0u);
+    expect_filled(scene, 0, one);
+    EXPECT_TRUE(std::signbit(scene.positions[0].x));
+    EXPECT_EQ(scene.batch_keys[1].layer, 0u);
 
     std::array<rf::core::SpriteInstance, many> source{};
 
@@ -558,44 +616,44 @@ TEST(FillSprites, one_and_many_fill_caller_storage)
     EXPECT_EQ(many_status, rf::core::EStatus::Ok);
     EXPECT_EQ(after_many, before_many);
     EXPECT_EQ(scene.sprite_count, many);
-    EXPECT_EQ(scene.sprites, storage.data());
+    EXPECT_EQ(scene.positions, columns.positions);
 
     for (std::uint32_t i = 0; i < many; ++i)
     {
-        expect_same_sprite(storage[i], source[i]);
+        expect_filled(scene, i, source[i]);
     }
 }
 
 TEST(FillSprites, keeps_negative_zero_and_non_finite)
 {
-    rf::core::SpriteInstance storage{};
+    Columns<1> columns{};
     rf::core::SpriteInstance source{};
     source.x = -0.0f;
     source.y = std::numeric_limits<float>::quiet_NaN();
     source.rotation = std::numeric_limits<float>::infinity();
 
     rf::core::RenderScene scene{};
-    scene.sprites = &storage;
-    scene.sprite_capacity = 1;
+    columns.bind(scene, 1);
 
     EXPECT_EQ(rf::core::fill_sprites(scene, &source, 1), rf::core::EStatus::Ok);
     EXPECT_EQ(scene.sprite_count, 1u);
-    EXPECT_TRUE(std::signbit(storage.x));
-    EXPECT_TRUE(std::isnan(storage.y));
-    EXPECT_TRUE(std::isinf(storage.rotation));
+    EXPECT_TRUE(std::signbit(scene.positions[0].x));
+    EXPECT_TRUE(std::isnan(scene.positions[0].y));
+    EXPECT_TRUE(std::isinf(scene.rotations[0].angle));
+    EXPECT_TRUE(std::isnan(scene.rotations[0].cos_angle));
+    EXPECT_TRUE(std::isnan(scene.rotations[0].sin_angle));
 }
 
 TEST(FillSprites, full_capacity_leaves_storage_unchanged)
 {
     constexpr std::uint32_t capacity = 2;
-    std::array<rf::core::SpriteInstance, capacity> storage{};
+    Columns<capacity> columns{};
     std::array<rf::core::SpriteInstance, capacity> first{};
     first[0] = sprite_with_marker(1);
     first[1] = sprite_with_marker(2);
 
     rf::core::RenderScene scene{};
-    scene.sprites = storage.data();
-    scene.sprite_capacity = capacity;
+    columns.bind(scene, capacity);
 
     ASSERT_EQ(rf::core::fill_sprites(scene, first.data(), capacity), rf::core::EStatus::Ok);
 
@@ -609,18 +667,18 @@ TEST(FillSprites, full_capacity_leaves_storage_unchanged)
     EXPECT_EQ(rf::core::fill_sprites(scene, overflow.data(), 3), rf::core::EStatus::OutOfCapacity);
     EXPECT_EQ(scene.sprite_count, capacity);
     EXPECT_EQ(scene.sprite_capacity, capacity);
-    EXPECT_EQ(scene.sprites, storage.data());
-    expect_same_sprite(storage[0], first[0]);
-    expect_same_sprite(storage[1], first[1]);
+    EXPECT_EQ(scene.positions, columns.positions);
+    expect_filled(scene, 0, first[0]);
+    expect_filled(scene, 1, first[1]);
 }
 
 TEST(FillSprites, count_zero_clears_count_without_writing)
 {
-    rf::core::SpriteInstance storage = sprite_with_marker(4);
+    Columns<1> columns{};
     rf::core::RenderScene scene{};
-    scene.sprites = &storage;
+    columns.bind(scene, 1);
+    scene.positions[0].x = 4.0f;
     scene.sprite_count = 1;
-    scene.sprite_capacity = 1;
 
     const std::uint32_t before = g_heap_allocations;
 
@@ -630,13 +688,13 @@ TEST(FillSprites, count_zero_clears_count_without_writing)
 
     EXPECT_EQ(after, before);
     EXPECT_EQ(scene.sprite_count, 0u);
-    expect_same_sprite(storage, sprite_with_marker(4));
+    EXPECT_EQ(scene.positions[0].x, 4.0f);
 
     rf::core::RenderScene empty{};
 
     EXPECT_EQ(rf::core::fill_sprites(empty, nullptr, 0), rf::core::EStatus::Ok);
     EXPECT_EQ(empty.sprite_count, 0u);
-    EXPECT_EQ(empty.sprites, nullptr);
+    EXPECT_EQ(empty.positions, nullptr);
 }
 
 TEST(FillSprites, second_fill_matches_the_first)
@@ -650,14 +708,12 @@ TEST(FillSprites, second_fill_matches_the_first)
         source[i].x = i == 0 ? -0.0f : source[i].x;
     }
 
-    std::array<rf::core::SpriteInstance, count> first_storage{};
-    std::array<rf::core::SpriteInstance, count> second_storage{};
+    Columns<count> first_columns{};
+    Columns<count> second_columns{};
     rf::core::RenderScene first{};
     rf::core::RenderScene second{};
-    first.sprites = first_storage.data();
-    second.sprites = second_storage.data();
-    first.sprite_capacity = count;
-    second.sprite_capacity = count;
+    first_columns.bind(first, count);
+    second_columns.bind(second, count);
 
     ASSERT_EQ(rf::core::fill_sprites(first, source.data(), count), rf::core::EStatus::Ok);
     ASSERT_EQ(rf::core::fill_sprites(second, source.data(), count), rf::core::EStatus::Ok);
@@ -665,32 +721,31 @@ TEST(FillSprites, second_fill_matches_the_first)
 
     EXPECT_EQ(first.sprite_count, count);
     EXPECT_EQ(second.sprite_count, count);
+    EXPECT_EQ(std::memcmp(first.positions, second.positions, sizeof(first_columns.positions)), 0);
+    EXPECT_EQ(std::memcmp(first.rotations, second.rotations, sizeof(first_columns.rotations)), 0);
+    EXPECT_EQ(std::memcmp(first.batch_keys, second.batch_keys, sizeof(first_columns.keys)), 0);
 
     for (std::uint32_t i = 0; i < count; ++i)
     {
-        expect_same_sprite(first_storage[i], second_storage[i]);
-        expect_same_sprite(first_storage[i], source[i]);
+        expect_filled(first, i, source[i]);
     }
 
-    EXPECT_TRUE(std::signbit(first_storage[0].x));
-    EXPECT_TRUE(std::signbit(second_storage[0].x));
+    EXPECT_TRUE(std::signbit(first.positions[0].x));
+    EXPECT_TRUE(std::signbit(second.positions[0].x));
 }
 
 TEST(FillSprites, starts_at_index_zero)
 {
-    std::array<rf::core::SpriteInstance, 4> storage{};
-    storage[0] = sprite_with_marker(1);
-    storage[1] = sprite_with_marker(2);
-
+    Columns<4> columns{};
     rf::core::RenderScene scene{};
-    scene.sprites = storage.data();
+    columns.bind(scene, 4);
+    columns.positions[1].x = 2.5f;
     scene.sprite_count = 2;
-    scene.sprite_capacity = 4;
 
     const rf::core::SpriteInstance replacement = sprite_with_marker(9);
 
     ASSERT_EQ(rf::core::fill_sprites(scene, &replacement, 1), rf::core::EStatus::Ok);
     EXPECT_EQ(scene.sprite_count, 1u);
-    expect_same_sprite(storage[0], replacement);
-    expect_same_sprite(storage[1], sprite_with_marker(2));
+    expect_filled(scene, 0, replacement);
+    EXPECT_EQ(scene.positions[1].x, 2.5f);
 }

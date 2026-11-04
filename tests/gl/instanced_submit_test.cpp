@@ -19,7 +19,13 @@
 #include <rf/core/material_desc.hpp>
 #include <rf/core/pipeline_desc.hpp>
 #include <rf/core/render_scene.hpp>
+#include <rf/core/sprite_batch_key.hpp>
+#include <rf/core/sprite_color.hpp>
 #include <rf/core/sprite_instance.hpp>
+#include <rf/core/sprite_position.hpp>
+#include <rf/core/sprite_rotation.hpp>
+#include <rf/core/sprite_size.hpp>
+#include <rf/core/sprite_uv.hpp>
 #include <rf/core/texture_desc.hpp>
 #include <rf/core/texture_upload.hpp>
 #include <rf/gl/gl_device.hpp>
@@ -318,6 +324,12 @@ namespace
     struct BatchScene
     {
         rf::core::SpriteInstance sprites[k_sprite_count]{};
+        rf::core::SpritePosition positions[k_sprite_count]{};
+        rf::core::SpriteSize sizes[k_sprite_count]{};
+        rf::core::SpriteRotation rotations[k_sprite_count]{};
+        rf::core::SpriteUv uvs[k_sprite_count]{};
+        rf::core::SpriteColor colors[k_sprite_count]{};
+        rf::core::SpriteBatchKey keys[k_sprite_count]{};
         rf::core::MaterialDesc materials[2]{};
         rf::core::Light light{};
         rf::core::GpuSpriteInstance instances[k_sprite_count]{};
@@ -374,9 +386,15 @@ namespace
             scene.camera.aspect = 8.0f;
             scene.camera.viewport_width = k_sprite_count;
             scene.camera.viewport_height = 1;
-            scene.sprites = sprites;
-            scene.sprite_count = k_sprite_count;
+            scene.positions = positions;
+            scene.sizes = sizes;
+            scene.rotations = rotations;
+            scene.uvs = uvs;
+            scene.colors = colors;
+            scene.batch_keys = keys;
             scene.sprite_capacity = k_sprite_count;
+            EXPECT_EQ(rf::core::fill_sprites(scene, sprites, k_sprite_count),
+                      rf::core::EStatus::Ok);
             scene.materials = materials;
             scene.material_count = material_count;
             scene.material_capacity = 2;

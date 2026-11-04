@@ -23,16 +23,19 @@
 #include <rf/core/material_desc.hpp>
 #include <rf/core/pipeline_handle.hpp>
 #include <rf/core/render_scene.hpp>
+#include <rf/core/sprite_batch_key.hpp>
+#include <rf/core/sprite_color.hpp>
 #include <rf/core/sprite_instance.hpp>
 #include <rf/core/sprite_key.hpp>
+#include <rf/core/sprite_position.hpp>
+#include <rf/core/sprite_rotation.hpp>
+#include <rf/core/sprite_size.hpp>
+#include <rf/core/sprite_uv.hpp>
 #include <thread>
 #include <vector>
 
 namespace
 {
-#if !defined(_WIN32)
-    extern "C" void sincosf(float angle, float* sine, float* cosine) noexcept;
-#endif
     using rf::core::Camera;
     using rf::core::CameraMatrices;
     using rf::core::CommandStream;
@@ -49,8 +52,99 @@ namespace
     using rf::core::LightTile;
     using rf::core::PipelineHandle;
     using rf::core::RenderScene;
-    using rf::core::SpriteInstance;
     using rf::core::SpriteKey;
+
+    struct HotSprite
+    {
+        float x = 0.0f;
+        float y = 0.0f;
+        float rotation = 0.0f;
+        float cos_angle = 0.0f;
+        float sin_angle = 0.0f;
+        float scale_x = 0.0f;
+        float scale_y = 0.0f;
+        float width = 0.0f;
+        float height = 0.0f;
+        float uv_rect[4]{};
+        float color[4]{};
+        std::uint32_t layer = 0;
+        rf::core::MaterialHandle material{};
+        std::uint32_t entity_index = 0;
+        std::uint32_t entity_generation = 0;
+    };
+
+    HotSprite load_hot(const RenderScene& scene, std::uint32_t index)
+    {
+        const rf::core::SpritePosition& position = scene.positions[index];
+        const rf::core::SpriteSize& size = scene.sizes[index];
+        const rf::core::SpriteRotation& rotation = scene.rotations[index];
+        const rf::core::SpriteUv& uv = scene.uvs[index];
+        const rf::core::SpriteColor& color = scene.colors[index];
+        const rf::core::SpriteBatchKey& key = scene.batch_keys[index];
+        HotSprite sprite{};
+        sprite.x = position.x;
+        sprite.y = position.y;
+        sprite.rotation = rotation.angle;
+        sprite.cos_angle = rotation.cos_angle;
+        sprite.sin_angle = rotation.sin_angle;
+        sprite.scale_x = size.scale_x;
+        sprite.scale_y = size.scale_y;
+        sprite.width = size.width;
+        sprite.height = size.height;
+        sprite.uv_rect[0] = uv.u0;
+        sprite.uv_rect[1] = uv.v0;
+        sprite.uv_rect[2] = uv.u1;
+        sprite.uv_rect[3] = uv.v1;
+        sprite.color[0] = color.r;
+        sprite.color[1] = color.g;
+        sprite.color[2] = color.b;
+        sprite.color[3] = color.a;
+        sprite.layer = key.layer;
+        sprite.material = rf::core::MaterialHandle{key.material_index, key.material_generation};
+        sprite.entity_index = key.entity_index;
+        sprite.entity_generation = key.entity_generation;
+        return sprite;
+    }
+
+    EStatus require_columns(const RenderScene& scene)
+    {
+        if (scene.sprite_count == 0u)
+        {
+            return EStatus::Ok;
+        }
+
+        if (scene.positions == nullptr)
+        {
+            return EStatus::InvalidArgument;
+        }
+
+        if (scene.sizes == nullptr)
+        {
+            return EStatus::InvalidArgument;
+        }
+
+        if (scene.rotations == nullptr)
+        {
+            return EStatus::InvalidArgument;
+        }
+
+        if (scene.uvs == nullptr)
+        {
+            return EStatus::InvalidArgument;
+        }
+
+        if (scene.colors == nullptr)
+        {
+            return EStatus::InvalidArgument;
+        }
+
+        if (scene.batch_keys == nullptr)
+        {
+            return EStatus::InvalidArgument;
+        }
+
+        return EStatus::Ok;
+    }
 
     struct SpriteOrder
     {
@@ -100,7 +194,6 @@ namespace
         CachedBlock sorted;
         CachedBlock span_counts;
         CachedBlock group_hist;
-        CachedBlock angles;
     };
 
     ThreadBlocks& thread_blocks()
@@ -312,7 +405,7 @@ namespace
         return EStatus::InvalidArgument;
     }
 
-    EStatus evaluate_sprite(const RenderScene& scene, const SpriteInstance& sprite, SpriteKey& key)
+    EStatus evaluate_sprite(const RenderScene& scene, const HotSprite& sprite, SpriteKey& key)
     {
         const float fields[] = {
             sprite.x,
@@ -354,8 +447,13 @@ namespace
             return pipeline_status;
         }
 
+        rf::core::SpriteInstance packed{};
+        packed.layer = sprite.layer;
+        packed.material = sprite.material;
+        packed.entity_index = sprite.entity_index;
+        packed.entity_generation = sprite.entity_generation;
         const EStatus key_status =
-            rf::core::sprite_key(sprite,
+            rf::core::sprite_key(packed,
                                  scene.materials[sprite.material.index].blend,
                                  pipeline_index,
                                  key);
@@ -433,60 +531,6 @@ namespace
         return EStatus::Ok;
     }
 
-    void write_instance(const SpriteInstance& sprite,
-                        float sine,
-                        float cosine,
-                        GpuSpriteInstance& instance)
-    {
-        instance.world_xx = canonical_float(sprite.scale_x * sprite.width * cosine);
-        instance.world_xy = canonical_float(-sprite.scale_y * sprite.height * sine);
-        instance.world_tx = canonical_float(sprite.x);
-        instance.world_yx = canonical_float(sprite.scale_x * sprite.width * sine);
-        instance.world_yy = canonical_float(sprite.scale_y * sprite.height * cosine);
-        instance.world_ty = canonical_float(sprite.y);
-        instance.u0 = canonical_float(sprite.uv_rect[0]);
-        instance.v0 = canonical_float(sprite.uv_rect[1]);
-        instance.u1 = canonical_float(sprite.uv_rect[2]);
-        instance.v1 = canonical_float(sprite.uv_rect[3]);
-        instance.color_r = canonical_float(sprite.color[0]);
-        instance.color_g = canonical_float(sprite.color[1]);
-        instance.color_b = canonical_float(sprite.color[2]);
-        instance.color_a = canonical_float(sprite.color[3]);
-        instance.normal_scale = 1.0f;
-        instance.pad0 = 0.0f;
-        instance.pad1 = 0.0f;
-        instance.pad2 = 0.0f;
-        instance.pad3 = 0.0f;
-        instance.pad4 = 0.0f;
-    }
-
-    void write_instance(const SpriteInstance& sprite, GpuSpriteInstance& instance)
-    {
-        // rotation 0 (and -0) is cos 1, sin 0. Multiply keeps Inf*0 as NaN.
-        float sine = 0.0f;
-        float cosine = 1.0f;
-
-        if (sprite.rotation != 0.0f)
-        {
-#if defined(_WIN32)
-            sine = std::sin(sprite.rotation);
-            cosine = std::cos(sprite.rotation);
-#else
-            sincosf(sprite.rotation, &sine, &cosine);
-#endif
-        }
-
-        write_instance(sprite, sine, cosine, instance);
-    }
-
-    void write_unrotated(const SpriteInstance& sprite, GpuSpriteInstance& instance)
-    {
-        // The axis path has already rejected a non-zero rotation. No trig call lives in this loop.
-        const float sine = 0.0f;
-        const float cosine = 1.0f;
-        write_instance(sprite, sine, cosine, instance);
-    }
-
     bool instance_finite(const GpuSpriteInstance& instance)
     {
         const float fields[] = {
@@ -529,7 +573,7 @@ namespace
     }
 
     void write_draw(const SpriteOrder& first,
-                    const SpriteInstance& sprite,
+                    const HotSprite& sprite,
                     std::uint32_t sequence,
                     std::uint32_t first_instance,
                     std::uint32_t instance_count,
@@ -591,7 +635,7 @@ namespace
 
     struct FillJob
     {
-        const SpriteInstance* sprites;
+        const RenderScene* scene;
         const SpriteOrder* order;
         GpuSpriteInstance* slots;
         std::uint32_t begin;
@@ -599,11 +643,13 @@ namespace
         bool finite;
     };
 
+    void write_axis_at(const RenderScene& scene, std::uint32_t index, GpuSpriteInstance& instance);
+
     void run_fill_job(FillJob* job)
     {
         for (std::uint32_t index = job->begin; index < job->end; ++index)
         {
-            write_instance(job->sprites[job->order[index].index], job->slots[index]);
+            write_axis_at(*job->scene, job->order[index].index, job->slots[index]);
 
             if (!instance_finite(job->slots[index]))
             {
@@ -622,7 +668,7 @@ namespace
     {
         if (ranges <= 1u)
         {
-            FillJob job{scene.sprites, order, slots, 0, scene.sprite_count, true};
+            FillJob job{&scene, order, slots, 0, scene.sprite_count, true};
             run_fill_job(&job);
             return job.finite;
         }
@@ -633,7 +679,7 @@ namespace
 
         for (std::uint32_t index = 0; index < ranges; ++index)
         {
-            jobs[index].sprites = scene.sprites;
+            jobs[index].scene = &scene;
             jobs[index].order = order;
             jobs[index].slots = slots;
             jobs[index].begin = span_begin(index, scene.sprite_count, ranges);
@@ -1312,7 +1358,7 @@ namespace
 
     void note_axis(AxisBins& bins,
                    std::uint32_t index,
-                   const SpriteInstance& sprite,
+                   const HotSprite& sprite,
                    const SpriteKey& key)
     {
         if (sprite.rotation != 0.0f)
@@ -1367,19 +1413,49 @@ namespace
 
     struct ScatterJob
     {
-        const SpriteInstance* sprites;
+        const RenderScene* scene;
         GpuSpriteInstance* dest;
         std::uint32_t* cursor;
         std::uint32_t begin;
         std::uint32_t end;
     };
 
+    void write_axis_at(const RenderScene& scene, std::uint32_t index, GpuSpriteInstance& instance)
+    {
+        const rf::core::SpritePosition& position = scene.positions[index];
+        const rf::core::SpriteSize& size = scene.sizes[index];
+        const rf::core::SpriteRotation& rotation = scene.rotations[index];
+        const rf::core::SpriteUv& uv = scene.uvs[index];
+        const rf::core::SpriteColor& color = scene.colors[index];
+        instance.world_xx = canonical_float(size.scale_x * size.width * rotation.cos_angle);
+        instance.world_xy = canonical_float(-size.scale_y * size.height * rotation.sin_angle);
+        instance.world_tx = canonical_float(position.x);
+        instance.world_yx = canonical_float(size.scale_x * size.width * rotation.sin_angle);
+        instance.world_yy = canonical_float(size.scale_y * size.height * rotation.cos_angle);
+        instance.world_ty = canonical_float(position.y);
+        instance.u0 = canonical_float(uv.u0);
+        instance.v0 = canonical_float(uv.v0);
+        instance.u1 = canonical_float(uv.u1);
+        instance.v1 = canonical_float(uv.v1);
+        instance.color_r = canonical_float(color.r);
+        instance.color_g = canonical_float(color.g);
+        instance.color_b = canonical_float(color.b);
+        instance.color_a = canonical_float(color.a);
+        instance.normal_scale = 1.0f;
+        instance.pad0 = 0.0f;
+        instance.pad1 = 0.0f;
+        instance.pad2 = 0.0f;
+        instance.pad3 = 0.0f;
+        instance.pad4 = 0.0f;
+    }
+
     void run_scatter(ScatterJob* job)
     {
         for (std::uint32_t index = job->begin; index < job->end; ++index)
         {
-            const SpriteInstance& sprite = job->sprites[index];
-            write_unrotated(sprite, job->dest[job->cursor[sprite.material.index]++]);
+            write_axis_at(*job->scene,
+                          index,
+                          job->dest[job->cursor[job->scene->batch_keys[index].material_index]++]);
         }
     }
 
@@ -1412,8 +1488,7 @@ namespace
 
             for (std::uint32_t index = 0; index < scene.sprite_count; ++index)
             {
-                const SpriteInstance& sprite = scene.sprites[index];
-                write_unrotated(sprite, dest[cursor[sprite.material.index]++]);
+                write_axis_at(scene, index, dest[cursor[scene.batch_keys[index].material_index]++]);
             }
 
             return;
@@ -1439,7 +1514,7 @@ namespace
 
         for (std::uint32_t worker = 0; worker < ranges; ++worker)
         {
-            jobs[worker].sprites = scene.sprites;
+            jobs[worker].scene = &scene;
             jobs[worker].dest = dest;
             jobs[worker].cursor = cursors + static_cast<std::size_t>(worker) * 256u;
             jobs[worker].begin = span_begin(worker, scene.sprite_count, ranges);
@@ -1467,7 +1542,7 @@ namespace
 
             const std::uint32_t source = bins.first[bin];
             write_draw(order[source],
-                       scene.sprites[source],
+                       load_hot(scene, source),
                        draw_index,
                        instance_cursor,
                        bins.count[bin],
@@ -1510,7 +1585,7 @@ namespace
 
             const std::uint32_t run_count = cursor - run_begin;
             write_draw(order[run_begin],
-                       scene.sprites[order[run_begin].index],
+                       load_hot(scene, order[run_begin].index),
                        draw_index,
                        instance_cursor,
                        run_count,
@@ -1565,7 +1640,8 @@ namespace
         for (std::uint32_t index = span.begin; index < span.end; ++index)
         {
             SpriteKey key{};
-            const EStatus status = evaluate_sprite(*ctx->scene, ctx->scene->sprites[index], key);
+            const HotSprite sprite = load_hot(*ctx->scene, index);
+            const EStatus status = evaluate_sprite(*ctx->scene, sprite, key);
 
             if (status != EStatus::Ok)
             {
@@ -1584,7 +1660,7 @@ namespace
             }
 
             span.last_lo = key.lo;
-            note_axis(span.bins, index, ctx->scene->sprites[index], key);
+            note_axis(span.bins, index, sprite, key);
         }
     }
 
@@ -1708,7 +1784,7 @@ namespace
         Failed,
     };
 
-    void note_group(GroupBits& bits, const SpriteInstance& sprite, const SpriteKey& key)
+    void note_group(GroupBits& bits, const HotSprite& sprite, const SpriteKey& key)
     {
         if (sprite.rotation != 0.0f)
         {
@@ -1762,7 +1838,7 @@ namespace
 
     struct GroupScanJob
     {
-        const SpriteInstance* sprites;
+        const RenderScene* scene;
         const SpriteOrder* order;
         GroupBits bits;
         std::uint32_t begin;
@@ -1782,7 +1858,14 @@ namespace
 
         for (std::uint32_t index = job.begin; index < job.end; ++index)
         {
-            note_group(job.bits, job.sprites[index], job.order[index].key);
+            const rf::core::SpriteSize& size = job.scene->sizes[index];
+            HotSprite sprite{};
+            sprite.rotation = job.scene->rotations[index].angle;
+            sprite.scale_x = size.scale_x;
+            sprite.scale_y = size.scale_y;
+            sprite.width = size.width;
+            sprite.height = size.height;
+            note_group(job.bits, sprite, job.order[index].key);
         }
     }
 
@@ -1915,55 +1998,32 @@ namespace
         }
     }
 
-    struct Angle
+    struct ProductJob
     {
-        float sine;
-        float cosine;
-    };
-
-    struct GroupTrigJob
-    {
-        const SpriteInstance* sprites;
-        Angle* angles;
+        const RenderScene* scene;
         std::uint32_t begin;
         std::uint32_t end;
         bool finite;
     };
 
-    struct GroupTrigCtx
+    struct ProductCtx
     {
-        GroupTrigJob* jobs;
+        ProductJob* jobs;
     };
 
-    void run_group_trig(void* opaque, std::uint32_t worker)
+    void run_products(void* opaque, std::uint32_t worker)
     {
-        GroupTrigJob& job = static_cast<GroupTrigCtx*>(opaque)->jobs[worker];
+        ProductJob& job = static_cast<ProductCtx*>(opaque)->jobs[worker];
         job.finite = true;
 
         for (std::uint32_t index = job.begin; index < job.end; ++index)
         {
-            const SpriteInstance& sprite = job.sprites[index];
-            Angle& angle = job.angles[index];
-
-            if (sprite.rotation == 0.0f)
-            {
-                angle.sine = 0.0f;
-                angle.cosine = 1.0f;
-            }
-            else
-            {
-#if defined(_WIN32)
-                angle.sine = std::sin(sprite.rotation);
-                angle.cosine = std::cos(sprite.rotation);
-#else
-                sincosf(sprite.rotation, &angle.sine, &angle.cosine);
-#endif
-            }
-
-            const float xx = sprite.scale_x * sprite.width * angle.cosine;
-            const float xy = -sprite.scale_y * sprite.height * angle.sine;
-            const float yx = sprite.scale_x * sprite.width * angle.sine;
-            const float yy = sprite.scale_y * sprite.height * angle.cosine;
+            const rf::core::SpriteRotation& rotation = job.scene->rotations[index];
+            const rf::core::SpriteSize& size = job.scene->sizes[index];
+            const float xx = size.scale_x * size.width * rotation.cos_angle;
+            const float xy = -size.scale_y * size.height * rotation.sin_angle;
+            const float yx = size.scale_x * size.width * rotation.sin_angle;
+            const float yy = size.scale_y * size.height * rotation.cos_angle;
 
             if (!finite_float(xx) || !finite_float(xy) || !finite_float(yx) || !finite_float(yy))
             {
@@ -1975,10 +2035,9 @@ namespace
 
     struct GroupWriteJob
     {
-        const SpriteInstance* sprites;
+        const RenderScene* scene;
         const SpriteOrder* order;
         const std::uint16_t* rank_of;
-        const Angle* angles;
         GpuSpriteInstance* dest;
         std::uint32_t* cursors;
         std::uint32_t stride;
@@ -1999,16 +2058,7 @@ namespace
         {
             const std::uint32_t bin = group_bin(job.order[index].key, job.rank_of, job.stride);
             GpuSpriteInstance& slot = job.dest[job.cursors[bin]++];
-            const SpriteInstance& sprite = job.sprites[index];
-
-            if (job.angles == nullptr)
-            {
-                write_instance(sprite, slot);
-            }
-            else
-            {
-                write_instance(sprite, job.angles[index].sine, job.angles[index].cosine, slot);
-            }
+            write_axis_at(*job.scene, index, slot);
         }
     }
 
@@ -2028,7 +2078,7 @@ namespace
 
         for (std::uint32_t worker = 0; worker < ranges; ++worker)
         {
-            scans[worker].sprites = scene.sprites;
+            scans[worker].scene = &scene;
             scans[worker].order = order;
             scans[worker].begin = span_begin(worker, scene.sprite_count, ranges);
             scans[worker].end = span_begin(worker + 1u, scene.sprite_count, ranges);
@@ -2138,55 +2188,30 @@ namespace
             return EPlace::Failed;
         }
 
-        const bool rotated = bits.any_rotation;
-
         if (bits.bad_product)
         {
             status = EStatus::InvalidArgument;
             return EPlace::Failed;
         }
 
-        Angle* angles = nullptr;
-
-        if (rotated)
+        if (bits.any_rotation)
         {
-            // A 32-bit size_t cannot hold every sprite count times the record size.
-            if constexpr (std::numeric_limits<std::uint32_t>::max() >
-                          (std::numeric_limits<std::size_t>::max() / sizeof(Angle)))
-            {
-                if (scene.sprite_count > std::numeric_limits<std::size_t>::max() / sizeof(Angle))
-                {
-                    status = EStatus::OutOfMemory;
-                    return EPlace::Failed;
-                }
-            }
-
-            angles = static_cast<Angle*>(thread_blocks().angles.ensure(
-                sizeof(Angle) * static_cast<std::size_t>(scene.sprite_count)));
-
-            if (angles == nullptr)
-            {
-                status = EStatus::OutOfMemory;
-                return EPlace::Failed;
-            }
-
-            GroupTrigJob trig_jobs[k_group_cap];
+            ProductJob product_jobs[k_group_cap];
 
             for (std::uint32_t worker = 0; worker < ranges; ++worker)
             {
-                trig_jobs[worker].sprites = scene.sprites;
-                trig_jobs[worker].angles = angles;
-                trig_jobs[worker].begin = scans[worker].begin;
-                trig_jobs[worker].end = scans[worker].end;
-                trig_jobs[worker].finite = true;
+                product_jobs[worker].scene = &scene;
+                product_jobs[worker].begin = scans[worker].begin;
+                product_jobs[worker].end = scans[worker].end;
+                product_jobs[worker].finite = true;
             }
 
-            GroupTrigCtx trig_ctx{trig_jobs};
-            worker_pool().run(ranges, run_group_trig, &trig_ctx);
+            ProductCtx product_ctx{product_jobs};
+            worker_pool().run(ranges, run_products, &product_ctx);
 
             for (std::uint32_t worker = 0; worker < ranges; ++worker)
             {
-                if (!trig_jobs[worker].finite)
+                if (!product_jobs[worker].finite)
                 {
                     status = EStatus::InvalidArgument;
                     return EPlace::Failed;
@@ -2206,10 +2231,9 @@ namespace
 
         for (std::uint32_t worker = 0; worker < ranges; ++worker)
         {
-            write_jobs[worker].sprites = scene.sprites;
+            write_jobs[worker].scene = &scene;
             write_jobs[worker].order = order;
             write_jobs[worker].rank_of = rank_of;
-            write_jobs[worker].angles = angles;
             write_jobs[worker].dest = out.instances;
             write_jobs[worker].cursors = cursors + static_cast<std::size_t>(worker) * row;
             write_jobs[worker].stride = stride;
@@ -2245,7 +2269,7 @@ namespace
 
                 const std::uint32_t source = firsts[bin];
                 write_draw(order[source],
-                           scene.sprites[source],
+                           load_hot(scene, source),
                            draw_index,
                            instance_cursor,
                            totals[bin],
@@ -2274,9 +2298,11 @@ namespace rf::core
             return EStatus::InvalidArgument;
         }
 
-        if (scene.sprite_count > 0 && scene.sprites == nullptr)
+        const EStatus columns = require_columns(scene);
+
+        if (columns != EStatus::Ok)
         {
-            return EStatus::InvalidArgument;
+            return columns;
         }
 
         if (scene.material_count > scene.material_capacity)
@@ -2346,7 +2372,8 @@ namespace rf::core
             for (std::uint32_t i = 0; i < scene.sprite_count; ++i)
             {
                 SpriteKey key{};
-                const EStatus status = evaluate_sprite(scene, scene.sprites[i], key);
+                const HotSprite sprite = load_hot(scene, i);
+                const EStatus status = evaluate_sprite(scene, sprite, key);
 
                 if (status != EStatus::Ok)
                 {
@@ -2359,7 +2386,7 @@ namespace rf::core
                     store.data[i].key = key;
                 }
 
-                note_axis(bins, i, scene.sprites[i], key);
+                note_axis(bins, i, sprite, key);
             }
         }
 

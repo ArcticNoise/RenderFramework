@@ -83,6 +83,7 @@ namespace rf::gl
         void release_buffer(std::uint32_t index);
         void release_pipeline(std::uint32_t index);
         rf::core::EStatus validate_draws(const rf::core::CommandStream& stream) const;
+        rf::core::EStatus prepare_tiles(const rf::core::CommandStream& stream);
         rf::core::EStatus ensure_draw_objects();
         rf::core::EStatus check_draw_programs(const rf::core::CommandStream& stream) const;
         rf::core::EStatus execute_draws(const rf::core::CommandStream& stream);
@@ -124,6 +125,8 @@ namespace rf::gl
         std::uint32_t instance_capacity_ = 0;
         std::uint32_t quad_array_ = 0;
         std::uint32_t instance_names_[4] = {};
+        void* instance_fences_[4] = {};
         std::uint32_t white_name_ = 0;
+        std::uint32_t tile_name_ = 0;
     };
 } // namespace rf::gl

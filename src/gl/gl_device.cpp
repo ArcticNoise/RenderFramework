@@ -1227,6 +1227,13 @@ namespace rf::gl
             {
                 return programs;
             }
+
+            const rf::core::EStatus tiles = prepare_tiles(stream);
+
+            if (tiles != rf::core::EStatus::Ok)
+            {
+                return tiles;
+            }
         }
 
         take_errors();

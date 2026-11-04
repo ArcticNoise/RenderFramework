@@ -134,6 +134,16 @@ if(NOT TARGET ECSFramework::ECSFramework)
 endif()
 target_link_libraries(Rendering.ECS PUBLIC ECSFramework::ECSFramework)
 
+# Times extract, build_commands, and submit from outside the libraries.
+option(RF_BUILD_PERF "Build the rf_perf harness" ON)
+if(RF_BUILD_PERF)
+    add_executable(rf_perf perf/rf_perf.cpp)
+    target_link_libraries(rf_perf PRIVATE Rendering.ECS Rendering.Backend.OpenGL rf_warnings)
+    target_include_directories(rf_perf PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gl")
+    target_compile_features(rf_perf PRIVATE cxx_std_20)
+    rf_msvc_no_exceptions(rf_perf)
+endif()
+
 option(RF_BUILD_TESTS "Build unit tests" ${PROJECT_IS_TOP_LEVEL})
 if(RF_BUILD_TESTS)
     cmake_policy(SET CMP0135 NEW)

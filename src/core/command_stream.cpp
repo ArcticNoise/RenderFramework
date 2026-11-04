@@ -4,6 +4,7 @@
 #include <rf/core/command_stream.hpp>
 #include <rf/core/draw_sprites_command.hpp>
 #include <rf/core/gpu_sprite_instance.hpp>
+#include <rf/core/light_tile.hpp>
 
 namespace
 {
@@ -110,6 +111,24 @@ namespace rf::core
         for (std::uint32_t i = 0; i < instance_count; ++i)
         {
             fnv_instance(hash, instances[i]);
+        }
+
+        if (tile_count > 0)
+        {
+            fnv_u32(hash, tile_count);
+            fnv_u32(hash, tiles_x);
+            fnv_u32(hash, tiles_y);
+
+            for (std::uint32_t tile_index = 0; tile_index < tile_count; ++tile_index)
+            {
+                const LightTile& tile = tiles[tile_index];
+                fnv_u32(hash, tile.count);
+
+                for (std::uint32_t slot = 0; slot < k_max_lights_per_tile; ++slot)
+                {
+                    fnv_u32(hash, tile.indices[slot]);
+                }
+            }
         }
 
         return hash;

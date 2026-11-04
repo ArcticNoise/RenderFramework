@@ -21,6 +21,7 @@
 #include <rf/core/frame_slot.hpp>
 #include <rf/core/gpu_sprite_instance.hpp>
 #include <rf/core/light.hpp>
+#include <rf/core/light_tile.hpp>
 #include <rf/core/material_desc.hpp>
 #include <rf/core/material_handle.hpp>
 #include <rf/core/module_info.hpp>

@@ -20,9 +20,11 @@
 #include <rf/core/draw_sprites_command.hpp>
 #include <rf/core/gpu_sprite_instance.hpp>
 #include <rf/core/light.hpp>
+#include <rf/core/light_tile.hpp>
 #include <rf/core/material_desc.hpp>
 #include <rf/core/pipeline_desc.hpp>
 #include <rf/core/render_scene.hpp>
+#include <rf/core/sprite_instance.hpp>
 #include <rf/core/texture_desc.hpp>
 #include <rf/core/texture_upload.hpp>
 #include <rf/gl/gl_device.hpp>
@@ -413,8 +415,6 @@ TEST(SpriteSubmit, light_type_and_stream_fields_are_not_hashed)
     rf::core::CommandStream stream{};
     stream.materials = &material;
     stream.material_count = 9;
-    stream.lights = &light;
-    stream.light_count = 2;
     rf::core::BuildDesc desc{};
     desc.thread_count = 1;
     ASSERT_EQ(rf::core::build_commands(scene, desc, stream), rf::core::EStatus::Ok);
@@ -424,12 +424,14 @@ TEST(SpriteSubmit, light_type_and_stream_fields_are_not_hashed)
     EXPECT_EQ(stream.viewport_height, 7u);
     EXPECT_EQ(stream.materials, &material);
     EXPECT_EQ(stream.material_count, 9u);
-    EXPECT_EQ(stream.lights, &light);
-    EXPECT_EQ(stream.light_count, 2u);
+    EXPECT_EQ(stream.lights, nullptr);
+    EXPECT_EQ(stream.light_count, 0u);
+    EXPECT_EQ(stream.tile_count, 0u);
     const std::uint64_t hash = stream.command_hash();
     stream.viewport_width = 1;
-    stream.light_count = 0;
-    stream.lights = nullptr;
+    stream.light_count = 2;
+    stream.lights = &light;
+    stream.tiles_x = 3;
     EXPECT_EQ(stream.command_hash(), hash);
 }
 
@@ -521,6 +523,25 @@ TEST(SpriteSubmit, draw_validation_covers_edges_without_gl)
     lights.stream.lights = points;
     lights.stream.light_count = 17;
     EXPECT_EQ(lights.submit(), rf::core::EStatus::OutOfCapacity);
+
+    rf::core::LightTile tile{};
+    tile.count = 16;
+
+    for (std::uint32_t slot = 0; slot < 16; ++slot)
+    {
+        tile.indices[slot] = slot;
+    }
+
+    lights.stream.tiles = &tile;
+    lights.stream.tile_count = 1;
+    lights.stream.tile_capacity = 1;
+    lights.stream.tiles_x = 1;
+    lights.stream.tiles_y = 1;
+    EXPECT_EQ(lights.submit(), rf::core::EStatus::StaleHandle);
+    lights.stream.tiles = nullptr;
+    lights.stream.tile_count = 0;
+    lights.stream.tiles_x = 0;
+    lights.stream.tiles_y = 0;
 
     points[0].range = 0.0f;
     lights.stream.light_count = 1;
@@ -1175,4 +1196,252 @@ TEST_F(SpriteGpu, missing_normal_and_a_closed_frame_leave_the_target)
     ASSERT_TRUE(read_pixels(1, 1, after));
     EXPECT_EQ(before, after);
     EXPECT_EQ(rf::gl::glGetError(), 0u);
+}
+
+namespace
+{
+    float saturate(float value)
+    {
+        if (value < 0.0f)
+        {
+            return 0.0f;
+        }
+
+        if (value > 1.0f)
+        {
+            return 1.0f;
+        }
+
+        return value;
+    }
+
+    Vec3 add_directional(Vec3 sum, Vec3 normal, const rf::core::Light& light)
+    {
+        const float len2 =
+            light.direction_x * light.direction_x + light.direction_y * light.direction_y;
+        const float inv = 1.0f / std::sqrt(len2);
+        const Vec3 toward = vec3(-light.direction_x * inv, -light.direction_y * inv, 0.0f);
+        float ndotl = dot3(normal, toward);
+
+        if (ndotl < 0.0f)
+        {
+            ndotl = 0.0f;
+        }
+
+        sum.x += light.color_r * light.intensity * ndotl;
+        sum.y += light.color_g * light.intensity * ndotl;
+        sum.z += light.color_b * light.intensity * ndotl;
+        return sum;
+    }
+
+    Vec3 add_point_or_spot(Vec3 sum,
+                           Vec3 normal,
+                           float world_x,
+                           float world_y,
+                           const rf::core::Light& light)
+    {
+        const float red = light.color_r * light.intensity;
+        const float green = light.color_g * light.intensity;
+        const float blue = light.color_b * light.intensity;
+        const float vx = light.position_x - world_x;
+        const float vy = light.position_y - world_y;
+        const float dist2 = vx * vx + vy * vy;
+        const bool spot = light.type == rf::core::ELightType::Spot;
+        Vec3 toward = vec3(0.0f, 0.0f, 1.0f);
+        float atten = 1.0f;
+
+        if (dist2 == 0.0f)
+        {
+            if (spot)
+            {
+                atten = 0.0f;
+            }
+        }
+        else
+        {
+            const float dist = std::sqrt(dist2);
+            toward = vec3(vx / dist, vy / dist, 0.0f);
+            const float falloff = saturate(1.0f - dist / light.range);
+            atten = falloff * falloff;
+
+            if (spot)
+            {
+                const float axis2 =
+                    light.direction_x * light.direction_x + light.direction_y * light.direction_y;
+                const float inv = 1.0f / std::sqrt(axis2);
+                const float cos_theta =
+                    -(toward.x * light.direction_x * inv + toward.y * light.direction_y * inv);
+                const float cos_inner = std::cos(light.inner_angle);
+                const float cos_outer = std::cos(light.outer_angle);
+                float cone = 0.0f;
+
+                if (cos_theta >= cos_outer)
+                {
+                    if (cos_inner <= cos_outer)
+                    {
+                        cone = 1.0f;
+                    }
+                    else
+                    {
+                        cone = saturate((cos_theta - cos_outer) / (cos_inner - cos_outer));
+                    }
+                }
+
+                atten *= cone;
+            }
+        }
+
+        float ndotl = dot3(normal, toward);
+
+        if (ndotl < 0.0f)
+        {
+            ndotl = 0.0f;
+        }
+
+        sum.x += red * atten * ndotl;
+        sum.y += green * atten * ndotl;
+        sum.z += blue * atten * ndotl;
+        return sum;
+    }
+} // namespace
+
+TEST_F(SpriteGpu, tiled_shade_matches_the_unculled_reference)
+{
+    constexpr std::uint32_t k_size = 4;
+    ColorTarget target;
+    ASSERT_TRUE(target.bind(k_size, k_size));
+    rf::core::MaterialDesc material{};
+    material.albedo = albedo_;
+    material.normal = normal_up_;
+    material.blend = rf::core::EBlendMode::Opaque;
+    rf::core::SpriteInstance sprite{};
+    sprite.scale_x = 1.0f;
+    sprite.scale_y = 1.0f;
+    sprite.width = 2.0f;
+    sprite.height = 2.0f;
+    sprite.uv_rect[2] = 1.0f;
+    sprite.uv_rect[3] = 1.0f;
+    sprite.color[0] = 1.0f;
+    sprite.color[1] = 1.0f;
+    sprite.color[2] = 1.0f;
+    sprite.color[3] = 1.0f;
+    sprite.material = rf::core::MaterialHandle{0, 1};
+    rf::core::Light lights[18] = {};
+    lights[0] = directional_light(0.25f, 0.0f, 0.0f, 1.0f);
+    lights[1].type = rf::core::ELightType::Point;
+    lights[1].position_y = 0.15f;
+    lights[1].color_g = 1.0f;
+    lights[1].intensity = 0.8f;
+    lights[1].range = 3.0f;
+    lights[1].tie = 1;
+    lights[2].type = rf::core::ELightType::Spot;
+    lights[2].position_y = 0.7f;
+    lights[2].direction_y = -1.0f;
+    lights[2].color_b = 1.0f;
+    lights[2].intensity = 0.9f;
+    lights[2].range = 4.0f;
+    lights[2].inner_angle = 0.15f;
+    lights[2].outer_angle = 0.9f;
+    lights[2].tie = 2;
+    lights[3].type = rf::core::ELightType::Spot;
+    lights[3].position_y = 0.7f;
+    lights[3].direction_y = 1.0f;
+    lights[3].color_r = 1.0f;
+    lights[3].intensity = 1.0f;
+    lights[3].range = 4.0f;
+    lights[3].outer_angle = 0.25f;
+    lights[3].tie = 3;
+
+    for (std::uint32_t i = 4; i < 18; ++i)
+    {
+        lights[i].type = rf::core::ELightType::Point;
+        lights[i].position_x = 6.0f;
+        lights[i].range = 0.2f;
+        lights[i].intensity = 4.0f;
+        lights[i].color_r = 1.0f;
+        lights[i].tie = i;
+    }
+
+    rf::core::LightTile tiles[1] = {};
+    rf::core::DrawSpritesCommand draws[1] = {};
+    rf::core::GpuSpriteInstance instances[1] = {};
+    rf::core::RenderScene scene{};
+    scene.camera.half_extent_y = 1.0f;
+    scene.camera.aspect = 1.0f;
+    scene.camera.viewport_width = k_size;
+    scene.camera.viewport_height = k_size;
+    scene.sprites = &sprite;
+    scene.sprite_count = 1;
+    scene.sprite_capacity = 1;
+    scene.materials = &material;
+    scene.material_count = 1;
+    scene.material_capacity = 1;
+    scene.lights = lights;
+    scene.light_count = 18;
+    scene.light_capacity = 18;
+    rf::core::CommandStream stream{};
+    stream.draws = draws;
+    stream.draw_capacity = 1;
+    stream.instances = instances;
+    stream.instance_capacity = 1;
+    stream.materials = &material;
+    stream.material_count = 1;
+    stream.tiles = tiles;
+    stream.tile_capacity = 1;
+    rf::core::BuildDesc desc{};
+    desc.thread_count = 1;
+    ASSERT_EQ(rf::core::build_commands(scene, desc, stream), rf::core::EStatus::Ok);
+    EXPECT_EQ(stream.tile_count, 1u);
+    EXPECT_EQ(stream.stats.clipped_lights, 0u);
+    EXPECT_GT(tiles[0].count, 0u);
+    EXPECT_LT(tiles[0].count, 16u);
+    const std::uint64_t hash = stream.command_hash();
+    ASSERT_EQ(device_.submit(stream), rf::core::EStatus::Ok);
+    EXPECT_EQ(stream.command_hash(), hash);
+    std::vector<std::uint8_t> pixels;
+    ASSERT_TRUE(read_pixels(k_size, k_size, pixels));
+    const Vec3 normal = facing_normal();
+    std::vector<std::uint8_t> reference(pixels.size(), 0);
+
+    for (std::uint32_t y = 0; y < k_size; ++y)
+    {
+        for (std::uint32_t x = 0; x < k_size; ++x)
+        {
+            const float world_x =
+                (static_cast<float>(x) + 0.5f) / static_cast<float>(k_size) * 2.0f - 1.0f;
+            const float world_y =
+                (static_cast<float>(y) + 0.5f) / static_cast<float>(k_size) * 2.0f - 1.0f;
+            Vec3 sum = vec3(0.0f, 0.0f, 0.0f);
+            sum = add_directional(sum, normal, lights[0]);
+
+            for (std::uint32_t i = 1; i < 18; ++i)
+            {
+                sum = add_point_or_spot(sum, normal, world_x, world_y, lights[i]);
+            }
+
+            const std::size_t pixel = (static_cast<std::size_t>(y) * k_size + x) * 4u;
+            reference[pixel] = store_channel(sum.x);
+            reference[pixel + 1] = store_channel(sum.y);
+            reference[pixel + 2] = store_channel(sum.z);
+            reference[pixel + 3] = 255;
+        }
+    }
+
+    ASSERT_EQ(pixels.size(), reference.size());
+
+    for (std::size_t index = 0; index < pixels.size(); ++index)
+    {
+        const int tolerance = index % 4u == 3u ? 0 : k_shade_tolerance;
+        expect_channel(pixels[index], static_cast<int>(reference[index]), tolerance);
+
+        const int delta =
+            static_cast<int>(pixels[index]) > static_cast<int>(reference[index])
+                ? static_cast<int>(pixels[index]) - static_cast<int>(reference[index])
+                : static_cast<int>(reference[index]) - static_cast<int>(pixels[index]);
+
+        if (delta > tolerance)
+        {
+            return;
+        }
+    }
 }

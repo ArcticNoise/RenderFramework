@@ -2,6 +2,7 @@
 #include "gl_device_slots.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <rf/core/EBlendMode.hpp>
 #include <rf/core/ELightType.hpp>
@@ -10,14 +11,25 @@
 #include <rf/core/draw_sprites_command.hpp>
 #include <rf/core/gpu_sprite_instance.hpp>
 #include <rf/core/light.hpp>
+#include <rf/core/light_tile.hpp>
 #include <rf/core/material_desc.hpp>
 #include <rf/gl/gl_device.hpp>
+#include <vector>
 
 namespace
 {
     constexpr std::uint32_t k_instance_stride = 80;
-    constexpr std::uint32_t k_max_directional = 4;
-    constexpr std::uint32_t k_max_point = 16;
+    constexpr rf::gl::GLbitfield k_map_write = 0x0002;
+    constexpr rf::gl::GLbitfield k_map_invalidate_range = 0x0004;
+    constexpr rf::gl::GLbitfield k_map_unsynchronized = 0x0020;
+    constexpr rf::gl::GLenum k_sync_gpu_commands_complete = 0x9117;
+    constexpr rf::gl::GLbitfield k_sync_flush_commands = 0x00000001;
+    constexpr rf::gl::GLuint64 k_timeout_ignored = 0xFFFFFFFFFFFFFFFFull;
+    constexpr rf::gl::GLenum k_already_signaled = 0x911A;
+    constexpr rf::gl::GLenum k_condition_satisfied = 0x911C;
+    constexpr std::uint32_t k_max_directional = rf::core::k_max_directional_lights;
+    constexpr std::uint32_t k_max_point = rf::core::k_max_lights_per_tile;
+    constexpr std::uint32_t k_tile_texels = 1 + rf::core::k_max_lights_per_tile * 3;
     constexpr rf::gl::GLenum k_float = 0x1406;
     constexpr rf::gl::GLenum k_triangle_strip = 0x0005;
     constexpr rf::gl::GLenum k_blend = 0x0BE2;
@@ -43,6 +55,8 @@ namespace
     constexpr rf::gl::GLenum k_rgba = 0x1908;
     constexpr rf::gl::GLenum k_unsigned_byte = 0x1401;
     constexpr rf::gl::GLenum k_rgba8 = 0x8058;
+    constexpr rf::gl::GLenum k_rgba32f = 0x8814;
+    constexpr rf::gl::GLenum k_max_texture_size = 0x0D33;
     constexpr rf::gl::GLenum k_texture_min_filter = 0x2801;
     constexpr rf::gl::GLenum k_texture_mag_filter = 0x2800;
     constexpr rf::gl::GLenum k_texture_wrap_s = 0x2802;
@@ -110,7 +124,8 @@ namespace
     rf::core::EStatus check_light(const rf::core::Light& light,
                                   std::uint32_t& ambient,
                                   std::uint32_t& directional,
-                                  std::uint32_t& points)
+                                  std::uint32_t& points,
+                                  bool tiled)
     {
         const rf::core::ELightType type = light.type;
 
@@ -187,7 +202,7 @@ namespace
         {
             ++directional;
 
-            if (directional > k_max_directional)
+            if (directional > rf::core::k_max_directional_lights)
             {
                 return rf::core::EStatus::OutOfCapacity;
             }
@@ -196,7 +211,7 @@ namespace
         {
             ++points;
 
-            if (points > k_max_point)
+            if (!tiled && points > rf::core::k_max_lights_per_tile)
             {
                 return rf::core::EStatus::OutOfCapacity;
             }
@@ -239,6 +254,12 @@ namespace
         rf::gl::GLint point_pos = -1;
         rf::gl::GLint point_color = -1;
         rf::gl::GLint point_spot = -1;
+        rf::gl::GLint tile_lights = -1;
+        rf::gl::GLint use_tiles = -1;
+        rf::gl::GLint tiles_x = -1;
+        rf::gl::GLint tiles_y = -1;
+        rf::gl::GLint viewport_x = -1;
+        rf::gl::GLint viewport_y = -1;
         rf::gl::GLint alpha_cutoff = -1;
         rf::gl::GLint premultiply = -1;
         rf::gl::GLint encode_srgb = -1;
@@ -257,14 +278,22 @@ namespace
         out.point_pos = rf::gl::glGetUniformLocation(program, "rf_point_pos");
         out.point_color = rf::gl::glGetUniformLocation(program, "rf_point_color");
         out.point_spot = rf::gl::glGetUniformLocation(program, "rf_point_spot");
+        out.tile_lights = rf::gl::glGetUniformLocation(program, "rf_tile_lights");
+        out.use_tiles = rf::gl::glGetUniformLocation(program, "rf_use_tiles");
+        out.tiles_x = rf::gl::glGetUniformLocation(program, "rf_tiles_x");
+        out.tiles_y = rf::gl::glGetUniformLocation(program, "rf_tiles_y");
+        out.viewport_x = rf::gl::glGetUniformLocation(program, "rf_viewport_x");
+        out.viewport_y = rf::gl::glGetUniformLocation(program, "rf_viewport_y");
         out.alpha_cutoff = rf::gl::glGetUniformLocation(program, "rf_alpha_cutoff");
         out.premultiply = rf::gl::glGetUniformLocation(program, "rf_premultiply");
         out.encode_srgb = rf::gl::glGetUniformLocation(program, "rf_encode_srgb");
         return out.clip >= 0 && out.albedo >= 0 && out.normal >= 0 && out.ambient >= 0 &&
                out.directional_count >= 0 && out.directional_dir >= 0 &&
                out.directional_color >= 0 && out.point_count >= 0 && out.point_pos >= 0 &&
-               out.point_color >= 0 && out.point_spot >= 0 && out.alpha_cutoff >= 0 &&
-               out.premultiply >= 0 && out.encode_srgb >= 0;
+               out.point_color >= 0 && out.point_spot >= 0 && out.tile_lights >= 0 &&
+               out.use_tiles >= 0 && out.tiles_x >= 0 && out.tiles_y >= 0 && out.viewport_x >= 0 &&
+               out.viewport_y >= 0 && out.alpha_cutoff >= 0 && out.premultiply >= 0 &&
+               out.encode_srgb >= 0;
     }
 
     struct DrawGuard
@@ -279,6 +308,7 @@ namespace
         rf::gl::GLint active_texture = 0;
         rf::gl::GLint texture0 = 0;
         rf::gl::GLint texture1 = 0;
+        rf::gl::GLint texture2 = 0;
         rf::gl::GLboolean blend = 0;
         rf::gl::GLboolean depth = 0;
         rf::gl::GLboolean cull = 0;
@@ -310,6 +340,8 @@ namespace
             rf::gl::glGetIntegerv(k_texture_binding_2d, &texture0);
             rf::gl::glActiveTexture(k_texture0 + 1);
             rf::gl::glGetIntegerv(k_texture_binding_2d, &texture1);
+            rf::gl::glActiveTexture(k_texture0 + 2);
+            rf::gl::glGetIntegerv(k_texture_binding_2d, &texture2);
             rf::gl::glActiveTexture(static_cast<rf::gl::GLenum>(active_texture));
             blend = rf::gl::glIsEnabled(k_blend);
             depth = rf::gl::glIsEnabled(k_depth_test);
@@ -348,6 +380,8 @@ namespace
             rf::gl::glBindTexture(k_texture_2d, static_cast<rf::gl::GLuint>(texture0));
             rf::gl::glActiveTexture(k_texture0 + 1);
             rf::gl::glBindTexture(k_texture_2d, static_cast<rf::gl::GLuint>(texture1));
+            rf::gl::glActiveTexture(k_texture0 + 2);
+            rf::gl::glBindTexture(k_texture_2d, static_cast<rf::gl::GLuint>(texture2));
             rf::gl::glActiveTexture(static_cast<rf::gl::GLenum>(active_texture));
             set_cap(k_blend, blend);
             set_cap(k_depth_test, depth);
@@ -362,6 +396,92 @@ namespace
                                         static_cast<rf::gl::GLenum>(dst_alpha));
         }
     };
+
+    rf::core::EStatus wait_slot(void*& fence)
+    {
+        if (fence == nullptr)
+        {
+            return rf::core::EStatus::Ok;
+        }
+
+        const auto sync = static_cast<rf::gl::GLsync>(fence);
+        const rf::gl::GLenum result =
+            rf::gl::glClientWaitSync(sync, k_sync_flush_commands, k_timeout_ignored);
+
+        if (result != k_already_signaled && result != k_condition_satisfied)
+        {
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        rf::gl::glDeleteSync(sync);
+        fence = nullptr;
+
+        if (drain_errors())
+        {
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        return rf::core::EStatus::Ok;
+    }
+
+    rf::core::EStatus signal_slot(void*& fence)
+    {
+        const rf::gl::GLsync sync = rf::gl::glFenceSync(k_sync_gpu_commands_complete, 0);
+
+        if (sync == nullptr || drain_errors())
+        {
+            if (sync != nullptr)
+            {
+                rf::gl::glDeleteSync(sync);
+            }
+
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        fence = sync;
+        return rf::core::EStatus::Ok;
+    }
+
+    rf::core::EStatus map_instances(std::uint32_t buffer_name,
+                                    void*& fence,
+                                    const rf::core::GpuSpriteInstance* instances,
+                                    std::uint32_t count)
+    {
+        const rf::core::EStatus waited = wait_slot(fence);
+
+        if (waited != rf::core::EStatus::Ok)
+        {
+            return waited;
+        }
+
+        rf::gl::glBindBuffer(k_array_buffer, buffer_name);
+        const rf::gl::GLsizeiptr bytes =
+            static_cast<rf::gl::GLsizeiptr>(static_cast<std::uint64_t>(count) * k_instance_stride);
+        void* mapped =
+            rf::gl::glMapBufferRange(k_array_buffer,
+                                     0,
+                                     bytes,
+                                     k_map_write | k_map_invalidate_range | k_map_unsynchronized);
+
+        if (mapped == nullptr || drain_errors())
+        {
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        std::memcpy(mapped, instances, static_cast<std::size_t>(bytes));
+        const rf::gl::GLboolean unmapped = rf::gl::glUnmapBuffer(k_array_buffer);
+
+        if (unmapped == 0 || drain_errors())
+        {
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        return rf::core::EStatus::Ok;
+    }
 
     void bind_attribs(std::uint32_t first_instance)
     {
@@ -427,6 +547,11 @@ namespace
                 color[1] = green;
                 color[2] = blue;
                 ++directional_count;
+                continue;
+            }
+
+            if (stream.tile_count > 0 || point_count >= k_max_point)
+            {
                 continue;
             }
 
@@ -509,6 +634,12 @@ uniform int rf_point_count;
 uniform vec4 rf_point_pos[16];
 uniform vec4 rf_point_color[16];
 uniform vec4 rf_point_spot[16];
+uniform sampler2D rf_tile_lights;
+uniform int rf_use_tiles;
+uniform int rf_tiles_x;
+uniform int rf_tiles_y;
+uniform int rf_viewport_x;
+uniform int rf_viewport_y;
 uniform float rf_alpha_cutoff;
 uniform int rf_premultiply;
 uniform int rf_encode_srgb;
@@ -558,6 +689,106 @@ vec3 shade(vec3 n)
         sum += rf_directional_color[i].rgb * max(dot(n, light), 0.0);
     }
 
+    if (rf_use_tiles != 0)
+    {
+        int tx = int(gl_FragCoord.x) - rf_viewport_x;
+        int ty = int(gl_FragCoord.y) - rf_viewport_y;
+        tx = tx / 128;
+        ty = ty / 128;
+
+        if (tx < 0)
+        {
+            tx = 0;
+        }
+
+        if (ty < 0)
+        {
+            ty = 0;
+        }
+
+        if (tx >= rf_tiles_x)
+        {
+            tx = rf_tiles_x - 1;
+        }
+
+        if (ty >= rf_tiles_y)
+        {
+            ty = rf_tiles_y - 1;
+        }
+
+        int tile = ty * rf_tiles_x + tx;
+        float count = texelFetch(rf_tile_lights, ivec2(0, tile), 0).r;
+
+        for (int s = 0; s < 16; ++s)
+        {
+            if (float(s) >= count)
+            {
+                break;
+            }
+
+            int base = 1 + s * 3;
+            vec4 pos = texelFetch(rf_tile_lights, ivec2(base, tile), 0);
+            vec4 color = texelFetch(rf_tile_lights, ivec2(base + 1, tile), 0);
+            vec4 spot_v = texelFetch(rf_tile_lights, ivec2(base + 2, tile), 0);
+            vec2 to_light = pos.xy - rf_world;
+            float dist2 = dot(to_light, to_light);
+            bool spot = pos.w > 0.5;
+            vec3 light = vec3(0.0, 0.0, 1.0);
+            float atten = 1.0;
+
+            if (dist2 == 0.0)
+            {
+                if (spot)
+                {
+                    atten = 0.0;
+                }
+            }
+            else
+            {
+                float dist = sqrt(dist2);
+                light = vec3(to_light / dist, 0.0);
+                float falloff = clamp(1.0 - dist / pos.z, 0.0, 1.0);
+                atten = falloff * falloff;
+
+                if (spot)
+                {
+                    vec2 axis = spot_v.xy;
+                    float axis2 = dot(axis, axis);
+
+                    if (axis2 == 0.0)
+                    {
+                        atten = 0.0;
+                    }
+                    else
+                    {
+                        vec3 axis_n = vec3(axis / sqrt(axis2), 0.0);
+                        float cos_theta = dot(-light, axis_n);
+                        float cos_inner = cos(spot_v.z);
+                        float cos_outer = cos(spot_v.w);
+                        float cone = 0.0;
+
+                        if (cos_theta >= cos_outer)
+                        {
+                            if (cos_inner <= cos_outer)
+                            {
+                                cone = 1.0;
+                            }
+                            else
+                            {
+                                cone = clamp((cos_theta - cos_outer) / (cos_inner - cos_outer), 0.0, 1.0);
+                            }
+                        }
+
+                        atten *= cone;
+                    }
+                }
+            }
+
+            sum += color.rgb * atten * max(dot(n, light), 0.0);
+        }
+    }
+    else
+    {
     for (int i = 0; i < 16; ++i)
     {
         if (i >= rf_point_count)
@@ -620,6 +851,7 @@ vec3 shade(vec3 n)
         }
 
         sum += rf_point_color[i].rgb * atten * max(dot(n, light), 0.0);
+        }
     }
 
     return sum;
@@ -684,7 +916,9 @@ void main()
                rf::gl::glDeleteVertexArrays != nullptr && rf::gl::glBindVertexArray != nullptr &&
                rf::gl::glGenBuffers != nullptr && rf::gl::glDeleteBuffers != nullptr &&
                rf::gl::glBindBuffer != nullptr && rf::gl::glBufferData != nullptr &&
-               rf::gl::glBufferSubData != nullptr && rf::gl::glVertexAttribPointer != nullptr &&
+               rf::gl::glMapBufferRange != nullptr && rf::gl::glUnmapBuffer != nullptr &&
+               rf::gl::glFenceSync != nullptr && rf::gl::glClientWaitSync != nullptr &&
+               rf::gl::glDeleteSync != nullptr && rf::gl::glVertexAttribPointer != nullptr &&
                rf::gl::glEnableVertexAttribArray != nullptr &&
                rf::gl::glVertexAttribDivisor != nullptr &&
                rf::gl::glDrawArraysInstanced != nullptr && rf::gl::glUseProgram != nullptr &&
@@ -705,6 +939,21 @@ void main()
     void GlDevice::release_draw_objects()
     {
         bool touched = false;
+
+        if (rf::gl::glDeleteSync != nullptr)
+        {
+            for (std::uint32_t i = 0; i < 4; ++i)
+            {
+                if (instance_fences_[i] == nullptr)
+                {
+                    continue;
+                }
+
+                rf::gl::glDeleteSync(static_cast<rf::gl::GLsync>(instance_fences_[i]));
+                instance_fences_[i] = nullptr;
+                touched = true;
+            }
+        }
 
         if (quad_array_ != 0 && rf::gl::glDeleteVertexArrays != nullptr)
         {
@@ -732,6 +981,13 @@ void main()
         {
             rf::gl::glDeleteTextures(1, &white_name_);
             white_name_ = 0;
+            touched = true;
+        }
+
+        if (tile_name_ != 0 && rf::gl::glDeleteTextures != nullptr)
+        {
+            rf::gl::glDeleteTextures(1, &tile_name_);
+            tile_name_ = 0;
             touched = true;
         }
 
@@ -767,11 +1023,17 @@ void main()
             }
         }
 
+        if (stream.light_count > rf::core::k_max_lights)
+        {
+            return rf::core::EStatus::OutOfCapacity;
+        }
+
         if (stream.light_count > 0 && stream.lights == nullptr)
         {
             return rf::core::EStatus::InvalidArgument;
         }
 
+        const bool tiled = stream.tile_count > 0;
         std::uint32_t ambient = 0;
         std::uint32_t directional = 0;
         std::uint32_t points = 0;
@@ -779,11 +1041,68 @@ void main()
         for (std::uint32_t i = 0; i < stream.light_count; ++i)
         {
             const rf::core::EStatus light =
-                check_light(stream.lights[i], ambient, directional, points);
+                check_light(stream.lights[i], ambient, directional, points, tiled);
 
             if (light != rf::core::EStatus::Ok)
             {
                 return light;
+            }
+        }
+
+        if (tiled)
+        {
+            if (stream.tiles == nullptr || stream.tiles_x == 0 || stream.tiles_y == 0)
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+
+            if (stream.tiles_y > (std::numeric_limits<std::uint32_t>::max() / stream.tiles_x))
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+
+            if (stream.tiles_x * stream.tiles_y != stream.tile_count)
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+
+            const std::uint32_t expect_x =
+                stream.viewport_width / rf::core::k_tile_size +
+                (stream.viewport_width % rf::core::k_tile_size == 0 ? 0u : 1u);
+            const std::uint32_t expect_y =
+                stream.viewport_height / rf::core::k_tile_size +
+                (stream.viewport_height % rf::core::k_tile_size == 0 ? 0u : 1u);
+
+            if (stream.tiles_x != expect_x || stream.tiles_y != expect_y)
+            {
+                return rf::core::EStatus::InvalidArgument;
+            }
+
+            for (std::uint32_t tile_index = 0; tile_index < stream.tile_count; ++tile_index)
+            {
+                const rf::core::LightTile& tile = stream.tiles[tile_index];
+
+                if (tile.count > rf::core::k_max_lights_per_tile)
+                {
+                    return rf::core::EStatus::InvalidArgument;
+                }
+
+                for (std::uint32_t slot = 0; slot < tile.count; ++slot)
+                {
+                    const std::uint32_t index = tile.indices[slot];
+
+                    if (index >= stream.light_count)
+                    {
+                        return rf::core::EStatus::InvalidArgument;
+                    }
+
+                    const rf::core::ELightType type = stream.lights[index].type;
+
+                    if (type != rf::core::ELightType::Point && type != rf::core::ELightType::Spot)
+                    {
+                        return rf::core::EStatus::InvalidArgument;
+                    }
+                }
             }
         }
 
@@ -1036,6 +1355,120 @@ void main()
         return rf::core::EStatus::Ok;
     }
 
+    rf::core::EStatus GlDevice::prepare_tiles(const rf::core::CommandStream& stream)
+    {
+        if (rf::gl::glGenTextures == nullptr || rf::gl::glBindTexture == nullptr ||
+            rf::gl::glTexImage2D == nullptr || rf::gl::glTexParameteri == nullptr ||
+            rf::gl::glDeleteTextures == nullptr || rf::gl::glGetIntegerv == nullptr)
+        {
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        if (stream.tile_count == 0 && tile_name_ != 0)
+        {
+            return rf::core::EStatus::Ok;
+        }
+
+        const std::uint32_t width = stream.tile_count == 0 ? 1u : k_tile_texels;
+        const std::uint32_t height = stream.tile_count == 0 ? 1u : stream.tile_count;
+        rf::gl::GLint max_size = 0;
+        rf::gl::glGetIntegerv(k_max_texture_size, &max_size);
+
+        if (drain_errors() || max_size <= 0 || width > static_cast<std::uint32_t>(max_size) ||
+            height > static_cast<std::uint32_t>(max_size))
+        {
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        std::vector<float> texels(static_cast<std::size_t>(width) * height * 4u, 0.0f);
+
+        if (stream.tile_count > 0)
+        {
+            for (std::uint32_t tile_index = 0; tile_index < stream.tile_count; ++tile_index)
+            {
+                const rf::core::LightTile& tile = stream.tiles[tile_index];
+                float* row =
+                    texels.data() + static_cast<std::size_t>(tile_index) * k_tile_texels * 4u;
+                row[0] = static_cast<float>(tile.count);
+
+                for (std::uint32_t slot = 0; slot < tile.count; ++slot)
+                {
+                    const rf::core::Light& light = stream.lights[tile.indices[slot]];
+                    float* pos = row + (1u + slot * 3u) * 4u;
+                    pos[0] = light.position_x;
+                    pos[1] = light.position_y;
+                    pos[2] = light.range;
+                    pos[3] = light.type == rf::core::ELightType::Spot ? 1.0f : 0.0f;
+                    pos[4] = light.color_r * light.intensity;
+                    pos[5] = light.color_g * light.intensity;
+                    pos[6] = light.color_b * light.intensity;
+                    pos[8] = light.direction_x;
+                    pos[9] = light.direction_y;
+                    pos[10] = light.inner_angle;
+                    pos[11] = light.outer_angle;
+                }
+            }
+        }
+
+        rf::gl::GLint previous = 0;
+        rf::gl::glGetIntegerv(k_texture_binding_2d, &previous);
+        rf::gl::GLuint name = 0;
+        rf::gl::glGenTextures(1, &name);
+
+        if (name == 0 || drain_errors())
+        {
+            if (name != 0)
+            {
+                rf::gl::glDeleteTextures(1, &name);
+            }
+
+            rf::gl::glBindTexture(k_texture_2d, static_cast<rf::gl::GLuint>(previous));
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        rf::gl::glBindTexture(k_texture_2d, name);
+        rf::gl::glTexParameteri(k_texture_2d,
+                                k_texture_min_filter,
+                                static_cast<rf::gl::GLint>(k_nearest));
+        rf::gl::glTexParameteri(k_texture_2d,
+                                k_texture_mag_filter,
+                                static_cast<rf::gl::GLint>(k_nearest));
+        rf::gl::glTexParameteri(k_texture_2d,
+                                k_texture_wrap_s,
+                                static_cast<rf::gl::GLint>(k_clamp_to_edge));
+        rf::gl::glTexParameteri(k_texture_2d,
+                                k_texture_wrap_t,
+                                static_cast<rf::gl::GLint>(k_clamp_to_edge));
+        rf::gl::glTexImage2D(k_texture_2d,
+                             0,
+                             static_cast<rf::gl::GLint>(k_rgba32f),
+                             static_cast<rf::gl::GLsizei>(width),
+                             static_cast<rf::gl::GLsizei>(height),
+                             0,
+                             k_rgba,
+                             k_float,
+                             texels.data());
+        rf::gl::glBindTexture(k_texture_2d, static_cast<rf::gl::GLuint>(previous));
+
+        if (drain_errors())
+        {
+            rf::gl::glDeleteTextures(1, &name);
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        if (tile_name_ != 0)
+        {
+            rf::gl::glDeleteTextures(1, &tile_name_);
+            drain_errors();
+        }
+
+        tile_name_ = name;
+        return rf::core::EStatus::Ok;
+    }
+
     rf::core::EStatus GlDevice::execute_draws(const rf::core::CommandStream& stream)
     {
         drain_errors();
@@ -1088,7 +1521,7 @@ void main()
             static_cast<std::uint32_t>(epoch % static_cast<std::uint64_t>(frames_in_flight_));
 
         if (slot >= 4 || (stream.instance_count > 0 && instance_names_[slot] == 0) ||
-            quad_array_ == 0 || white_name_ == 0)
+            quad_array_ == 0 || white_name_ == 0 || tile_name_ == 0)
         {
             guard.restore();
             drain_errors();
@@ -1096,16 +1529,23 @@ void main()
         }
 
         rf::gl::glBindVertexArray(quad_array_);
+        bool uploaded = false;
 
         if (stream.instance_count > 0)
         {
-            rf::gl::glBindBuffer(k_array_buffer, instance_names_[slot]);
-            rf::gl::glBufferSubData(
-                k_array_buffer,
-                0,
-                static_cast<rf::gl::GLsizeiptr>(static_cast<std::uint64_t>(stream.instance_count) *
-                                                k_instance_stride),
-                stream.instances);
+            const rf::core::EStatus mapped = map_instances(instance_names_[slot],
+                                                           instance_fences_[slot],
+                                                           stream.instances,
+                                                           stream.instance_count);
+
+            if (mapped != rf::core::EStatus::Ok)
+            {
+                guard.restore();
+                drain_errors();
+                return mapped;
+            }
+
+            uploaded = true;
         }
 
         float ambient[3] = {};
@@ -1125,6 +1565,8 @@ void main()
                     point_color,
                     point_spot,
                     point_count);
+
+        rf::core::EStatus draw_status = rf::core::EStatus::Ok;
 
         for (std::uint32_t draw_index = 0; draw_index < stream.draw_count; ++draw_index)
         {
@@ -1151,6 +1593,14 @@ void main()
             rf::gl::glUniform4fv(locations.point_pos, k_max_point, point_pos);
             rf::gl::glUniform4fv(locations.point_color, k_max_point, point_color);
             rf::gl::glUniform4fv(locations.point_spot, k_max_point, point_spot);
+            rf::gl::glUniform1i(locations.tile_lights, 2);
+            rf::gl::glUniform1i(locations.use_tiles, stream.tile_count > 0 ? 1 : 0);
+            rf::gl::glUniform1i(locations.tiles_x, static_cast<rf::gl::GLint>(stream.tiles_x));
+            rf::gl::glUniform1i(locations.tiles_y, static_cast<rf::gl::GLint>(stream.tiles_y));
+            rf::gl::glUniform1i(locations.viewport_x,
+                                static_cast<rf::gl::GLint>(stream.viewport_x));
+            rf::gl::glUniform1i(locations.viewport_y,
+                                static_cast<rf::gl::GLint>(stream.viewport_y));
             rf::gl::glUniform1i(locations.albedo, 0);
             rf::gl::glUniform1i(locations.normal, 1);
             rf::gl::glUniform1f(locations.alpha_cutoff, material.alpha_cutoff);
@@ -1165,6 +1615,8 @@ void main()
             rf::gl::glBindTexture(k_texture_2d, albedo);
             rf::gl::glActiveTexture(k_texture0 + 1);
             rf::gl::glBindTexture(k_texture_2d, textures_[material.normal.index].name);
+            rf::gl::glActiveTexture(k_texture0 + 2);
+            rf::gl::glBindTexture(k_texture_2d, tile_name_);
 
             if (blend == rf::core::EBlendMode::Opaque)
             {
@@ -1189,16 +1641,24 @@ void main()
 
             if (drain_errors())
             {
-                guard.restore();
-                drain_errors();
-                return rf::core::EStatus::BackendFailure;
+                draw_status = rf::core::EStatus::BackendFailure;
+                break;
             }
+        }
+
+        rf::core::EStatus fence_status = rf::core::EStatus::Ok;
+
+        if (uploaded)
+        {
+            fence_status = signal_slot(instance_fences_[slot]);
         }
 
         guard.restore();
 
-        if (drain_errors())
+        if (draw_status != rf::core::EStatus::Ok || fence_status != rf::core::EStatus::Ok ||
+            drain_errors())
         {
+            drain_errors();
             return rf::core::EStatus::BackendFailure;
         }
 

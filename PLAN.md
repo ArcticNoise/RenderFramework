@@ -111,3 +111,11 @@ Check: the GL draw count equals `draw_count`. Two materials produce two instance
 A separate binary, not a GoogleTest, times `build_commands` from the outside.
 
 Check: the 100000-sprite scene from the design prints the median milliseconds and the hash. The hash equals the 1-thread hash. The run does not assert the 2 ms budget on a software-only VM. It records the host so a later desktop run can be compared.
+
+## 19. CPU performance to budget
+
+Profile `extract` and `build_commands` with the task 18 harness on its 100000-sprite scene, then remove the work that profile names. Command bytes stay the same at 1 thread and at N threads.
+
+`extract` leaves an identity-ordered prefix in place and stable-sorts only a prefix that is not ordered. `build_commands` packs each sprite key once. It counting-sorts keys when they share a pass, a layer, and a pipeline, `lo` is already ordered, and the material index is below 256. Every other scene uses `std::stable_sort`. Instances are evaluated once, after that order, into scratch kept on the calling thread, then copied into the stream. `thread_count == 1` does the fill on the caller. A greater count fills sorted spans on `ranges_used` workers.
+
+Check: `perf/rf_perf` prints one `command_hash` for 1 thread and for N threads, and that hash matches the harness scene from task 18. The 1-vs-N command tests stay green. The run does not assert the 2 ms budget. The pull request records the medians.

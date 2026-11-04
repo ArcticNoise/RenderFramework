@@ -48,7 +48,7 @@ Until `PLAN.md` is done, implement only from it. Do not invent a parallel archit
 This is a hard requirement for Core and for extraction. The byte layout is in `docs/design.md`.
 
 - The same `RenderScene`, and the same ECS `World` contents, produce the same command stream, the same sort keys, the same batches, and the same `command_hash`, at thread count 1 and at any larger count the caller passes. Allocation addresses, `unordered_*` iteration, and timing do not change that.
-- Sorts are `std::stable_sort` over a key that already breaks every tie.
+- Sorts are stable over a key that already breaks every tie. The general path is `std::stable_sort`. A stable counting sort may replace it when the order is the same.
 - `command_hash` runs on the calling thread after the stream is complete. It is FNV-1a 64 over canonical bytes. It is not `World::state_hash()`.
 - `World::state_hash()` is the ECS oracle: same API sequence, same registered names, same `WorldConfig` except `thread_count`, same `dt` sequence, bit-identical. Compare 1 thread vs N. Not sleep. Not "approximately equal".
 - Do not compile the libraries with `-ffast-math` or `/fp:fast`.

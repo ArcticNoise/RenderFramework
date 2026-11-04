@@ -1,8 +1,10 @@
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <numbers>
 #include <rf/core/EBlendMode.hpp>
@@ -51,40 +53,62 @@ namespace
         SpriteKey key;
     };
 
-    struct SpriteOrderStore
+    struct CachedBlock
     {
-        SpriteOrder* data;
+        void* data = nullptr;
+        std::size_t bytes = 0;
 
-        SpriteOrderStore()
-            : data(nullptr)
-        {
-        }
+        CachedBlock() = default;
+        CachedBlock(const CachedBlock&) = delete;
+        CachedBlock& operator=(const CachedBlock&) = delete;
 
-        SpriteOrderStore(const SpriteOrderStore&) = delete;
-        SpriteOrderStore& operator=(const SpriteOrderStore&) = delete;
-
-        ~SpriteOrderStore()
+        ~CachedBlock()
         {
             std::free(data);
         }
+
+        void* ensure(std::size_t need)
+        {
+            if (need <= bytes)
+            {
+                return data;
+            }
+
+            void* grown = std::malloc(need);
+
+            if (grown == nullptr)
+            {
+                return nullptr;
+            }
+
+            std::free(data);
+            data = grown;
+            bytes = need;
+            return data;
+        }
+    };
+
+    struct ThreadBlocks
+    {
+        CachedBlock orders;
+        CachedBlock instances;
+        CachedBlock sorted;
+    };
+
+    ThreadBlocks& thread_blocks()
+    {
+        static thread_local ThreadBlocks blocks;
+        return blocks;
+    }
+
+    struct SpriteOrderStore
+    {
+        SpriteOrder* data = nullptr;
     };
 
     struct InstanceStore
     {
-        GpuSpriteInstance* data;
-
-        InstanceStore()
-            : data(nullptr)
-        {
-        }
-
-        InstanceStore(const InstanceStore&) = delete;
-        InstanceStore& operator=(const InstanceStore&) = delete;
-
-        ~InstanceStore()
-        {
-            std::free(data);
-        }
+        GpuSpriteInstance* data = nullptr;
     };
 
     float canonical_float(float value)
@@ -99,7 +123,8 @@ namespace
 
     bool finite_float(float value)
     {
-        return std::isfinite(value);
+        const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+        return (bits & 0x7f800000u) != 0x7f800000u;
     }
 
     EStatus pipeline_index_for(EBlendMode blend, std::uint32_t& pipeline_index)
@@ -313,22 +338,6 @@ namespace
         return batches;
     }
 
-    bool evaluated_instances_finite(const RenderScene& scene, const SpriteOrder* order)
-    {
-        for (std::uint32_t i = 0; i < scene.sprite_count; ++i)
-        {
-            GpuSpriteInstance instance{};
-            write_instance(scene.sprites[order[i].index], instance);
-
-            if (!instance_finite(instance))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
     void write_draw(const SpriteOrder& first,
                     const SpriteInstance& sprite,
                     std::uint32_t sequence,
@@ -390,48 +399,144 @@ namespace
         return extra * (base + 1u) + (index - extra) * base;
     }
 
-    void fill_sprite_range(const SpriteInstance* sprites,
-                           GpuSpriteInstance* slots,
-                           std::uint32_t begin,
-                           std::uint32_t end)
+    struct FillJob
     {
-        for (std::uint32_t index = begin; index < end; ++index)
+        const SpriteInstance* sprites;
+        const SpriteOrder* order;
+        GpuSpriteInstance* slots;
+        std::uint32_t begin;
+        std::uint32_t end;
+        bool finite;
+    };
+
+    void run_fill_job(FillJob* job)
+    {
+        for (std::uint32_t index = job->begin; index < job->end; ++index)
         {
-            write_instance(sprites[index], slots[index]);
+            write_instance(job->sprites[job->order[index].index], job->slots[index]);
+
+            if (!instance_finite(job->slots[index]))
+            {
+                job->finite = false;
+                return;
+            }
         }
+
+        job->finite = true;
     }
 
-    void fill_ranges(const RenderScene& scene, std::uint32_t ranges_used, GpuSpriteInstance* slots)
+    bool fill_sorted(const RenderScene& scene,
+                     const SpriteOrder* order,
+                     GpuSpriteInstance* slots,
+                     std::uint32_t ranges)
     {
-        std::vector<std::thread> workers;
-        workers.reserve(ranges_used);
-
-        for (std::uint32_t index = 0; index < ranges_used; ++index)
+        if (ranges <= 1u)
         {
-            const std::uint32_t begin = span_begin(index, scene.sprite_count, ranges_used);
-            const std::uint32_t end = span_begin(index + 1u, scene.sprite_count, ranges_used);
-            workers.emplace_back(fill_sprite_range, scene.sprites, slots, begin, end);
+            FillJob job{scene.sprites, order, slots, 0, scene.sprite_count, true};
+            run_fill_job(&job);
+            return job.finite;
+        }
+
+        std::vector<FillJob> jobs(ranges);
+        std::vector<std::thread> workers;
+        workers.reserve(ranges);
+
+        for (std::uint32_t index = 0; index < ranges; ++index)
+        {
+            jobs[index].sprites = scene.sprites;
+            jobs[index].order = order;
+            jobs[index].slots = slots;
+            jobs[index].begin = span_begin(index, scene.sprite_count, ranges);
+            jobs[index].end = span_begin(index + 1u, scene.sprite_count, ranges);
+            jobs[index].finite = true;
+            workers.emplace_back(run_fill_job, &jobs[index]);
         }
 
         for (std::thread& worker : workers)
         {
             worker.join();
         }
-    }
 
-    bool ordered_scratch_finite(const GpuSpriteInstance* scratch,
-                                const SpriteOrder* order,
-                                std::uint32_t count)
-    {
-        for (std::uint32_t i = 0; i < count; ++i)
+        for (const FillJob& job : jobs)
         {
-            if (!instance_finite(scratch[order[i].index]))
+            if (!job.finite)
             {
                 return false;
             }
         }
 
         return true;
+    }
+
+    enum class EKeyOrder : std::uint8_t
+    {
+        Counted = 0,
+        UseStable,
+        OutOfMemory,
+    };
+
+    EKeyOrder counting_sort_keys(SpriteOrder* order, std::uint32_t count)
+    {
+        const std::uint64_t pass_layer_pipeline = order[0].key.hi >> 32;
+        std::uint32_t max_material = static_cast<std::uint32_t>(order[0].key.hi);
+
+        for (std::uint32_t index = 1; index < count; ++index)
+        {
+            if (order[index].key.lo < order[index - 1].key.lo)
+            {
+                return EKeyOrder::UseStable;
+            }
+
+            if ((order[index].key.hi >> 32) != pass_layer_pipeline)
+            {
+                return EKeyOrder::UseStable;
+            }
+
+            const std::uint32_t material = static_cast<std::uint32_t>(order[index].key.hi);
+
+            if (material > max_material)
+            {
+                max_material = material;
+            }
+        }
+
+        if (max_material >= 256u)
+        {
+            return EKeyOrder::UseStable;
+        }
+
+        std::uint32_t histogram[256] = {};
+
+        for (std::uint32_t index = 0; index < count; ++index)
+        {
+            ++histogram[static_cast<std::uint32_t>(order[index].key.hi)];
+        }
+
+        std::uint32_t sum = 0;
+
+        for (std::uint32_t bin = 0; bin <= max_material; ++bin)
+        {
+            const std::uint32_t bin_count = histogram[bin];
+            histogram[bin] = sum;
+            sum += bin_count;
+        }
+
+        SpriteOrder* sorted = static_cast<SpriteOrder*>(
+            thread_blocks().sorted.ensure(sizeof(SpriteOrder) * static_cast<std::size_t>(count)));
+
+        if (sorted == nullptr)
+        {
+            return EKeyOrder::OutOfMemory;
+        }
+
+        for (std::uint32_t index = 0; index < count; ++index)
+        {
+            const std::uint32_t bin = static_cast<std::uint32_t>(order[index].key.hi);
+            sorted[histogram[bin]++] = order[index];
+        }
+
+        std::memcpy(order, sorted, sizeof(SpriteOrder) * static_cast<std::size_t>(count));
+        return EKeyOrder::Counted;
     }
 
     EStatus allocate_instances(InstanceStore& store, std::uint32_t count)
@@ -449,7 +554,7 @@ namespace
         }
 
         store.data = static_cast<GpuSpriteInstance*>(
-            std::malloc(instance_bytes * static_cast<std::size_t>(count)));
+            thread_blocks().instances.ensure(instance_bytes * static_cast<std::size_t>(count)));
 
         if (store.data == nullptr)
         {
@@ -969,6 +1074,13 @@ namespace
                       const LightGrid& grid,
                       CommandStream& out)
     {
+        if (scene.sprite_count > 0)
+        {
+            std::memcpy(out.instances,
+                        scratch,
+                        sizeof(GpuSpriteInstance) * static_cast<std::size_t>(scene.sprite_count));
+        }
+
         std::uint32_t cursor = 0;
         std::uint32_t instance_cursor = 0;
         std::uint32_t draw_index = 0;
@@ -985,21 +1097,6 @@ namespace
             }
 
             const std::uint32_t run_count = cursor - run_begin;
-
-            for (std::uint32_t i = 0; i < run_count; ++i)
-            {
-                const std::uint32_t source = order[run_begin + i].index;
-
-                if (scratch == nullptr)
-                {
-                    write_instance(scene.sprites[source], out.instances[instance_cursor + i]);
-                }
-                else
-                {
-                    out.instances[instance_cursor + i] = scratch[source];
-                }
-            }
-
             write_draw(order[run_begin],
                        scene.sprites[order[run_begin].index],
                        draw_index,
@@ -1075,14 +1172,45 @@ namespace rf::core
             return EStatus::InvalidArgument;
         }
 
+        SpriteOrderStore store;
+        bool sort_oom = false;
+
+        if (scene.sprite_count > 0)
+        {
+            constexpr std::size_t order_bytes = sizeof(SpriteOrder);
+            bool too_big = false;
+
+            // A 32-bit size_t cannot hold every sprite count times the record size.
+            if constexpr (std::numeric_limits<std::uint32_t>::max() >
+                          (std::numeric_limits<std::size_t>::max() / order_bytes))
+            {
+                too_big =
+                    scene.sprite_count > (std::numeric_limits<std::size_t>::max() / order_bytes);
+            }
+
+            if (!too_big)
+            {
+                store.data = static_cast<SpriteOrder*>(thread_blocks().orders.ensure(
+                    order_bytes * static_cast<std::size_t>(scene.sprite_count)));
+            }
+
+            sort_oom = store.data == nullptr;
+        }
+
         for (std::uint32_t i = 0; i < scene.sprite_count; ++i)
         {
-            SpriteKey ignored{};
-            const EStatus status = evaluate_sprite(scene, scene.sprites[i], ignored);
+            SpriteKey key{};
+            const EStatus status = evaluate_sprite(scene, scene.sprites[i], key);
 
             if (status != EStatus::Ok)
             {
                 return status;
+            }
+
+            if (store.data != nullptr)
+            {
+                store.data[i].index = i;
+                store.data[i].key = key;
             }
         }
 
@@ -1104,61 +1232,42 @@ namespace rf::core
             return EStatus::InvalidArgument;
         }
 
-        SpriteOrderStore store;
+        if (sort_oom)
+        {
+            return EStatus::OutOfMemory;
+        }
+
         InstanceStore instances;
         const std::uint32_t ranges_used = ranges_for(desc.thread_count, scene.sprite_count);
 
         if (scene.sprite_count > 0)
         {
-            constexpr std::size_t order_bytes = sizeof(SpriteOrder);
+            const EStatus allocated = allocate_instances(instances, scene.sprite_count);
 
-            // A 32-bit size_t cannot hold every sprite count times the record size.
-            if constexpr (std::numeric_limits<std::uint32_t>::max() >
-                          (std::numeric_limits<std::size_t>::max() / order_bytes))
+            if (allocated != EStatus::Ok)
             {
-                if (scene.sprite_count > (std::numeric_limits<std::size_t>::max() / order_bytes))
-                {
-                    return EStatus::OutOfMemory;
-                }
+                return allocated;
             }
+        }
 
-            store.data = static_cast<SpriteOrder*>(
-                std::malloc(order_bytes * static_cast<std::size_t>(scene.sprite_count)));
+        if (scene.sprite_count > 1u)
+        {
+            const EKeyOrder ordered = counting_sort_keys(store.data, scene.sprite_count);
 
-            if (store.data == nullptr)
+            if (ordered == EKeyOrder::OutOfMemory)
             {
                 return EStatus::OutOfMemory;
             }
 
-            for (std::uint32_t i = 0; i < scene.sprite_count; ++i)
+            if (ordered == EKeyOrder::UseStable)
             {
-                store.data[i].index = i;
-                const EStatus status = evaluate_sprite(scene, scene.sprites[i], store.data[i].key);
-
-                if (status != EStatus::Ok)
-                {
-                    return status;
-                }
+                std::stable_sort(store.data,
+                                 store.data + scene.sprite_count,
+                                 [](const SpriteOrder& left, const SpriteOrder& right)
+                                 {
+                                     return left.key < right.key;
+                                 });
             }
-
-            if (desc.thread_count > 1)
-            {
-                const EStatus allocated = allocate_instances(instances, scene.sprite_count);
-
-                if (allocated != EStatus::Ok)
-                {
-                    return allocated;
-                }
-
-                fill_ranges(scene, ranges_used, instances.data);
-            }
-
-            std::stable_sort(store.data,
-                             store.data + scene.sprite_count,
-                             [](const SpriteOrder& left, const SpriteOrder& right)
-                             {
-                                 return left.key < right.key;
-                             });
         }
 
         const std::uint32_t batch_count = count_batches(store.data, scene.sprite_count);
@@ -1178,14 +1287,7 @@ namespace rf::core
             return EStatus::InvalidArgument;
         }
 
-        if (instances.data != nullptr)
-        {
-            if (!ordered_scratch_finite(instances.data, store.data, scene.sprite_count))
-            {
-                return EStatus::InvalidArgument;
-            }
-        }
-        else if (scene.sprite_count > 0 && !evaluated_instances_finite(scene, store.data))
+        if (scene.sprite_count > 0 && !fill_sorted(scene, store.data, instances.data, ranges_used))
         {
             return EStatus::InvalidArgument;
         }

@@ -13,24 +13,28 @@
 namespace
 {
     constexpr wchar_t k_class_name[] = L"rf.platform.Window";
+    // IDC_ARROW. The macro is MAKEINTRESOURCEA unless UNICODE is defined.
+    constexpr WORD k_idc_arrow = 32512;
 
     rf::platform::EKey key_from_vk(WPARAM vk)
     {
-        if (vk >= 'A' && vk <= 'Z')
+        const auto code = static_cast<std::uint32_t>(vk);
+
+        if (code >= static_cast<std::uint32_t>('A') && code <= static_cast<std::uint32_t>('Z'))
         {
-            const auto offset = static_cast<std::uint16_t>(vk - 'A');
+            const auto offset = static_cast<std::uint16_t>(code - static_cast<std::uint32_t>('A'));
             return static_cast<rf::platform::EKey>(
                 static_cast<std::uint16_t>(rf::platform::EKey::A) + offset);
         }
 
-        if (vk >= '0' && vk <= '9')
+        if (code >= static_cast<std::uint32_t>('0') && code <= static_cast<std::uint32_t>('9'))
         {
-            const auto offset = static_cast<std::uint16_t>(vk - '0');
+            const auto offset = static_cast<std::uint16_t>(code - static_cast<std::uint32_t>('0'));
             return static_cast<rf::platform::EKey>(
                 static_cast<std::uint16_t>(rf::platform::EKey::Digit0) + offset);
         }
 
-        switch (vk)
+        switch (code)
         {
         case VK_LEFT:
             return rf::platform::EKey::Left;
@@ -69,10 +73,10 @@ namespace
         }
 
         WNDCLASSEXW cls{};
-        cls.cbSize = sizeof(cls);
+        cls.cbSize = static_cast<UINT>(sizeof(cls));
         cls.lpfnWndProc = proc;
         cls.hInstance = GetModuleHandleW(nullptr);
-        cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        cls.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(k_idc_arrow));
         cls.hbrBackground = reinterpret_cast<HBRUSH>(static_cast<INT_PTR>(COLOR_WINDOW + 1));
         cls.lpszClassName = k_class_name;
         atom = RegisterClassExW(&cls);
@@ -363,8 +367,8 @@ namespace rf::platform
                                           style,
                                           CW_USEDEFAULT,
                                           CW_USEDEFAULT,
-                                          rect.right - rect.left,
-                                          rect.bottom - rect.top,
+                                          static_cast<int>(rect.right - rect.left),
+                                          static_cast<int>(rect.bottom - rect.top),
                                           nullptr,
                                           nullptr,
                                           GetModuleHandleW(nullptr),

@@ -64,6 +64,7 @@ find_package(Threads REQUIRED)
 add_library(Rendering.Core STATIC
     src/core/build_commands.cpp
     src/core/camera_matrices.cpp
+    src/core/device.cpp
     src/core/frame_ring.cpp
     src/core/command_stream.cpp
     src/core/module_info.cpp
@@ -73,6 +74,9 @@ add_library(Rendering.ECS STATIC
     src/ecs/extract_sprites.cpp
     src/ecs/module_info.cpp)
 set(RF_GL_PLATFORM_SOURCES
+    src/gl/generated/gl_functions.cpp
+    src/gl/gl_device.cpp
+    src/gl/sprite_submit.cpp
     src/gl/platform/event_queue.cpp
     src/gl/platform/gl_context.cpp
     src/gl/platform/gl_version.cpp
@@ -99,6 +103,8 @@ foreach(target Rendering.Core Rendering.ECS Rendering.Backend.OpenGL)
     target_compile_features(${target} PUBLIC cxx_std_20)
     rf_msvc_no_exceptions(${target})
 endforeach()
+
+target_include_directories(Rendering.Backend.OpenGL PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gl)
 
 target_link_libraries(Rendering.Core PUBLIC Threads::Threads)
 target_link_libraries(Rendering.ECS PUBLIC Rendering.Core)
@@ -127,6 +133,16 @@ if(NOT TARGET ECSFramework::ECSFramework)
     message(FATAL_ERROR "third_party/ECSFramework did not define ECSFramework::ECSFramework")
 endif()
 target_link_libraries(Rendering.ECS PUBLIC ECSFramework::ECSFramework)
+
+# Times extract, build_commands, and submit from outside the libraries.
+option(RF_BUILD_PERF "Build the rf_perf harness" ON)
+if(RF_BUILD_PERF)
+    add_executable(rf_perf perf/rf_perf.cpp)
+    target_link_libraries(rf_perf PRIVATE Rendering.ECS Rendering.Backend.OpenGL rf_warnings)
+    target_include_directories(rf_perf PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gl")
+    target_compile_features(rf_perf PRIVATE cxx_std_20)
+    rf_msvc_no_exceptions(rf_perf)
+endif()
 
 option(RF_BUILD_TESTS "Build unit tests" ${PROJECT_IS_TOP_LEVEL})
 if(RF_BUILD_TESTS)

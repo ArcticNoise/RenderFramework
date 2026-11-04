@@ -1,4 +1,5 @@
 #include "event_queue.hpp"
+#include "x11_error.hpp"
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -14,26 +15,6 @@
 
 namespace
 {
-    int g_x_error = 0;
-
-    int on_x_error(Display*, XErrorEvent* event)
-    {
-        g_x_error = event->error_code;
-        return 0;
-    }
-
-    void ensure_xlib()
-    {
-        static bool ready = false;
-
-        if (!ready)
-        {
-            XInitThreads();
-            XSetErrorHandler(&on_x_error);
-            ready = true;
-        }
-    }
-
     rf::platform::EKey key_from_keysym(KeySym symbol)
     {
         if (symbol >= XK_a && symbol <= XK_z)
@@ -282,15 +263,14 @@ namespace rf::platform
 
     rf::core::EStatus Window::open_native(const WindowDesc& desc)
     {
-        ensure_xlib();
-        Display* const display = XOpenDisplay(nullptr);
+        Display* const display = x11_open_display();
 
         if (display == nullptr)
         {
             return rf::core::EStatus::BackendFailure;
         }
 
-        g_x_error = 0;
+        x11_clear_error();
         auto* native = static_cast<Native*>(std::malloc(sizeof(Native)));
 
         if (native == nullptr)
@@ -356,7 +336,7 @@ namespace rf::platform
 
         XSync(display, False);
 
-        if (g_x_error != 0 || native->pump_error != rf::core::EStatus::Ok)
+        if (x11_error_code() != 0 || native->pump_error != rf::core::EStatus::Ok)
         {
             const rf::core::EStatus status = native->pump_error != rf::core::EStatus::Ok
                                                  ? native->pump_error

@@ -1,5 +1,4 @@
 #include <cstdint>
-#include <cstdlib>
 #include <rf/platform/gl_context.hpp>
 #include <rf/platform/gl_context_desc.hpp>
 
@@ -73,18 +72,32 @@ namespace rf::platform
             return rf::core::EStatus::InvalidArgument;
         }
 
-        return rf::core::EStatus::Unsupported;
+        if (!desc.offscreen)
+        {
+            return rf::core::EStatus::Unsupported;
+        }
+
+        return open_native(desc);
     }
 
     rf::core::EStatus GlContext::make_current()
     {
-        return rf::core::EStatus::Unsupported;
+        if (native_ == nullptr)
+        {
+            return rf::core::EStatus::Unsupported;
+        }
+
+        return bind_native();
     }
 
     rf::core::EStatus GlContext::destroy()
     {
-        std::free(native_);
-        native_ = nullptr;
+        if (native_ == nullptr)
+        {
+            return rf::core::EStatus::Ok;
+        }
+
+        close_native();
         return rf::core::EStatus::Ok;
     }
 } // namespace rf::platform

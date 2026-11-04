@@ -6,6 +6,7 @@
 
 namespace rf::core
 {
+    struct Light;
     struct MaterialDesc;
     struct MaterialHandle;
     struct SpriteInstance;
@@ -16,6 +17,9 @@ namespace rf::core
         SpriteInstance* sprites = nullptr;
         std::uint32_t sprite_count = 0;
         std::uint32_t sprite_capacity = 0;
+        Light* lights = nullptr;
+        std::uint32_t light_count = 0;
+        std::uint32_t light_capacity = 0;
         MaterialDesc* materials = nullptr;
         std::uint32_t material_count = 0;
         std::uint32_t material_capacity = 0;

@@ -26,5 +26,9 @@ namespace rf::platform
     private:
         struct Native;
         Native* native_ = nullptr;
+
+        rf::core::EStatus open_native(const GlContextDesc& desc);
+        void close_native();
+        rf::core::EStatus bind_native();
     };
 } // namespace rf::platform

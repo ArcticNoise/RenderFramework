@@ -127,3 +127,11 @@ Cut the serial material gather and the instance copy on the task 18 scene. Comma
 When every rotation is zero, keys share a pass, a layer, and a pipeline, `lo` is already ordered, and every material index is below 256, workers count materials and write `out.instances` from a deterministic prefix. `rotation == 0` uses `cos = 1` and `sin = 0`. Every other scene still counting-sorts or stable-sorts into scratch and copies.
 
 Check: `perf/rf_perf` prints one hash for 1 thread and for N, the task 18 hash. An axis-aligned scene matches at 1 thread and at N, including a gap in the material bins and a non-finite product that leaves the stream unchanged. The run does not assert the 2 ms budget. The pull request records the medians.
+
+## 21. Realistic scene and the general path
+
+The task 18 scene is one pass, one layer, one pipeline, rotation 0, and already in entity order. `rf_perf` also builds a fixed realistic scene: 32 materials, opaque and alpha, 8 layers, about half the sprites rotated, creation order shuffled, and the same lights. The default run reports both. Smoke runs both at a small count.
+
+Profile `build_commands` on that scene. A faster general order stays only when its bytes match a stable sort at 1 thread and at N. The task 18 hash stays `b17f1dabdbfdc97d`.
+
+Check: both scenes print one hash at thread counts 1, 4, and 8. The 1-vs-N command tests stay green. The run does not assert the 2 ms budget. The pull request records both medians.

@@ -30,6 +30,9 @@
 
 namespace
 {
+#if !defined(_WIN32)
+    extern "C" void sincosf(float angle, float* sine, float* cosine) noexcept;
+#endif
     using rf::core::Camera;
     using rf::core::CameraMatrices;
     using rf::core::CommandStream;
@@ -96,6 +99,8 @@ namespace
         CachedBlock instances;
         CachedBlock sorted;
         CachedBlock span_counts;
+        CachedBlock group_hist;
+        CachedBlock angles;
     };
 
     ThreadBlocks& thread_blocks()
@@ -428,18 +433,11 @@ namespace
         return EStatus::Ok;
     }
 
-    void write_instance(const SpriteInstance& sprite, GpuSpriteInstance& instance)
+    void write_instance(const SpriteInstance& sprite,
+                        float sine,
+                        float cosine,
+                        GpuSpriteInstance& instance)
     {
-        // rotation 0 (and -0) is cos 1, sin 0. Multiply keeps Inf*0 as NaN.
-        float sine = 0.0f;
-        float cosine = 1.0f;
-
-        if (sprite.rotation != 0.0f)
-        {
-            sine = std::sin(sprite.rotation);
-            cosine = std::cos(sprite.rotation);
-        }
-
         instance.world_xx = canonical_float(sprite.scale_x * sprite.width * cosine);
         instance.world_xy = canonical_float(-sprite.scale_y * sprite.height * sine);
         instance.world_tx = canonical_float(sprite.x);
@@ -460,6 +458,33 @@ namespace
         instance.pad2 = 0.0f;
         instance.pad3 = 0.0f;
         instance.pad4 = 0.0f;
+    }
+
+    void write_instance(const SpriteInstance& sprite, GpuSpriteInstance& instance)
+    {
+        // rotation 0 (and -0) is cos 1, sin 0. Multiply keeps Inf*0 as NaN.
+        float sine = 0.0f;
+        float cosine = 1.0f;
+
+        if (sprite.rotation != 0.0f)
+        {
+#if defined(_WIN32)
+            sine = std::sin(sprite.rotation);
+            cosine = std::cos(sprite.rotation);
+#else
+            sincosf(sprite.rotation, &sine, &cosine);
+#endif
+        }
+
+        write_instance(sprite, sine, cosine, instance);
+    }
+
+    void write_unrotated(const SpriteInstance& sprite, GpuSpriteInstance& instance)
+    {
+        // The axis path has already rejected a non-zero rotation. No trig call lives in this loop.
+        const float sine = 0.0f;
+        const float cosine = 1.0f;
+        write_instance(sprite, sine, cosine, instance);
     }
 
     bool instance_finite(const GpuSpriteInstance& instance)
@@ -1354,7 +1379,7 @@ namespace
         for (std::uint32_t index = job->begin; index < job->end; ++index)
         {
             const SpriteInstance& sprite = job->sprites[index];
-            write_instance(sprite, job->dest[job->cursor[sprite.material.index]++]);
+            write_unrotated(sprite, job->dest[job->cursor[sprite.material.index]++]);
         }
     }
 
@@ -1388,7 +1413,7 @@ namespace
             for (std::uint32_t index = 0; index < scene.sprite_count; ++index)
             {
                 const SpriteInstance& sprite = scene.sprites[index];
-                write_instance(sprite, dest[cursor[sprite.material.index]++]);
+                write_unrotated(sprite, dest[cursor[sprite.material.index]++]);
             }
 
             return;
@@ -1655,6 +1680,584 @@ namespace
 
         return EStatus::Ok;
     }
+
+    constexpr std::uint32_t k_group_cap = 64;
+    constexpr std::uint32_t k_pass_span = 2;
+    constexpr std::uint32_t k_layer_span = 256;
+    constexpr std::uint32_t k_pipeline_span = 4;
+    constexpr std::uint32_t k_group_bits = k_pass_span * k_layer_span * k_pipeline_span;
+    constexpr std::uint32_t k_group_words = k_group_bits / 64u;
+
+    struct GroupBits
+    {
+        std::uint64_t word[k_group_words];
+        std::uint32_t max_material;
+        std::uint64_t first_lo;
+        std::uint64_t last_lo;
+        bool wide;
+        bool any_rotation;
+        bool bad_product;
+        bool lo_sorted;
+        bool saw;
+    };
+
+    enum class EPlace : std::uint8_t
+    {
+        Skip = 0,
+        Done,
+        Failed,
+    };
+
+    void note_group(GroupBits& bits, const SpriteInstance& sprite, const SpriteKey& key)
+    {
+        if (sprite.rotation != 0.0f)
+        {
+            bits.any_rotation = true;
+        }
+        else if (!finite_float(sprite.scale_x * sprite.width) ||
+                 !finite_float(sprite.scale_y * sprite.height))
+        {
+            bits.bad_product = true;
+        }
+
+        const std::uint32_t material = static_cast<std::uint32_t>(key.hi);
+
+        if (material >= 256u)
+        {
+            bits.wide = true;
+        }
+        else if (material > bits.max_material)
+        {
+            bits.max_material = material;
+        }
+
+        const std::uint32_t top = static_cast<std::uint32_t>(key.hi >> 32);
+        const std::uint32_t pipeline = top & 0xffffu;
+        const std::uint32_t layer = (top >> 16) & 0xffu;
+        const std::uint32_t pass = top >> 24;
+
+        if (pass >= k_pass_span || pipeline >= k_pipeline_span)
+        {
+            bits.wide = true;
+        }
+        else
+        {
+            // Pass, then layer, then pipeline. That is the order of SpriteKey::hi.
+            const std::uint32_t bit = ((pass * k_layer_span) + layer) * k_pipeline_span + pipeline;
+            bits.word[bit >> 6] |= std::uint64_t{1} << (bit & 63u);
+        }
+
+        if (!bits.saw)
+        {
+            bits.first_lo = key.lo;
+            bits.saw = true;
+        }
+        else if (key.lo < bits.last_lo)
+        {
+            bits.lo_sorted = false;
+        }
+
+        bits.last_lo = key.lo;
+    }
+
+    struct GroupScanJob
+    {
+        const SpriteInstance* sprites;
+        const SpriteOrder* order;
+        GroupBits bits;
+        std::uint32_t begin;
+        std::uint32_t end;
+    };
+
+    struct GroupScanCtx
+    {
+        GroupScanJob* jobs;
+    };
+
+    void run_group_scan(void* opaque, std::uint32_t worker)
+    {
+        GroupScanJob& job = static_cast<GroupScanCtx*>(opaque)->jobs[worker];
+        job.bits = {};
+        job.bits.lo_sorted = true;
+
+        for (std::uint32_t index = job.begin; index < job.end; ++index)
+        {
+            note_group(job.bits, job.sprites[index], job.order[index].key);
+        }
+    }
+
+    bool merge_groups(const GroupScanJob* jobs, std::uint32_t ranges, GroupBits& out)
+    {
+        out = {};
+        out.lo_sorted = true;
+        bool previous = false;
+        std::uint64_t previous_lo = 0;
+
+        for (std::uint32_t worker = 0; worker < ranges; ++worker)
+        {
+            const GroupBits& bits = jobs[worker].bits;
+
+            if (bits.wide)
+            {
+                return false;
+            }
+
+            if (bits.any_rotation)
+            {
+                out.any_rotation = true;
+            }
+
+            if (bits.bad_product)
+            {
+                out.bad_product = true;
+            }
+
+            if (!bits.saw)
+            {
+                continue;
+            }
+
+            if (bits.max_material > out.max_material)
+            {
+                out.max_material = bits.max_material;
+            }
+
+            for (std::uint32_t word = 0; word < k_group_words; ++word)
+            {
+                out.word[word] |= bits.word[word];
+            }
+
+            if (!bits.lo_sorted || (previous && bits.first_lo < previous_lo))
+            {
+                out.lo_sorted = false;
+            }
+
+            previous = true;
+            previous_lo = bits.last_lo;
+        }
+
+        return out.lo_sorted;
+    }
+
+    std::uint32_t count_group_bits(const GroupBits& bits)
+    {
+        std::uint32_t count = 0;
+
+        for (std::uint32_t word = 0; word < k_group_words; ++word)
+        {
+            count += static_cast<std::uint32_t>(std::popcount(bits.word[word]));
+        }
+
+        return count;
+    }
+
+    void fill_group_ranks(const GroupBits& bits, std::uint16_t* rank_of)
+    {
+        std::uint32_t rank = 0;
+
+        for (std::uint32_t bit = 0; bit < k_group_bits; ++bit)
+        {
+            const std::uint64_t mask = std::uint64_t{1} << (bit & 63u);
+
+            if ((bits.word[bit >> 6] & mask) == 0u)
+            {
+                continue;
+            }
+
+            rank_of[bit] = static_cast<std::uint16_t>(rank);
+            ++rank;
+        }
+    }
+
+    std::uint32_t group_bin(const SpriteKey& key,
+                            const std::uint16_t* rank_of,
+                            std::uint32_t stride)
+    {
+        const std::uint32_t top = static_cast<std::uint32_t>(key.hi >> 32);
+        const std::uint32_t pipeline = top & 0xffffu;
+        const std::uint32_t layer = (top >> 16) & 0xffu;
+        const std::uint32_t pass = top >> 24;
+        const std::uint32_t bit = ((pass * k_layer_span) + layer) * k_pipeline_span + pipeline;
+        const std::uint32_t material = static_cast<std::uint32_t>(key.hi);
+        return static_cast<std::uint32_t>(rank_of[bit]) * stride + material;
+    }
+
+    struct GroupCountJob
+    {
+        const SpriteOrder* order;
+        const std::uint16_t* rank_of;
+        std::uint32_t* counts;
+        std::uint32_t* firsts;
+        std::uint32_t stride;
+        std::uint32_t begin;
+        std::uint32_t end;
+    };
+
+    struct GroupCountCtx
+    {
+        GroupCountJob* jobs;
+    };
+
+    void run_group_count(void* opaque, std::uint32_t worker)
+    {
+        GroupCountJob& job = static_cast<GroupCountCtx*>(opaque)->jobs[worker];
+
+        for (std::uint32_t index = job.begin; index < job.end; ++index)
+        {
+            const std::uint32_t bin = group_bin(job.order[index].key, job.rank_of, job.stride);
+
+            if (job.counts[bin] == 0u)
+            {
+                job.firsts[bin] = index;
+            }
+
+            ++job.counts[bin];
+        }
+    }
+
+    struct Angle
+    {
+        float sine;
+        float cosine;
+    };
+
+    struct GroupTrigJob
+    {
+        const SpriteInstance* sprites;
+        Angle* angles;
+        std::uint32_t begin;
+        std::uint32_t end;
+        bool finite;
+    };
+
+    struct GroupTrigCtx
+    {
+        GroupTrigJob* jobs;
+    };
+
+    void run_group_trig(void* opaque, std::uint32_t worker)
+    {
+        GroupTrigJob& job = static_cast<GroupTrigCtx*>(opaque)->jobs[worker];
+        job.finite = true;
+
+        for (std::uint32_t index = job.begin; index < job.end; ++index)
+        {
+            const SpriteInstance& sprite = job.sprites[index];
+            Angle& angle = job.angles[index];
+
+            if (sprite.rotation == 0.0f)
+            {
+                angle.sine = 0.0f;
+                angle.cosine = 1.0f;
+            }
+            else
+            {
+#if defined(_WIN32)
+                angle.sine = std::sin(sprite.rotation);
+                angle.cosine = std::cos(sprite.rotation);
+#else
+                sincosf(sprite.rotation, &angle.sine, &angle.cosine);
+#endif
+            }
+
+            const float xx = sprite.scale_x * sprite.width * angle.cosine;
+            const float xy = -sprite.scale_y * sprite.height * angle.sine;
+            const float yx = sprite.scale_x * sprite.width * angle.sine;
+            const float yy = sprite.scale_y * sprite.height * angle.cosine;
+
+            if (!finite_float(xx) || !finite_float(xy) || !finite_float(yx) || !finite_float(yy))
+            {
+                job.finite = false;
+                return;
+            }
+        }
+    }
+
+    struct GroupWriteJob
+    {
+        const SpriteInstance* sprites;
+        const SpriteOrder* order;
+        const std::uint16_t* rank_of;
+        const Angle* angles;
+        GpuSpriteInstance* dest;
+        std::uint32_t* cursors;
+        std::uint32_t stride;
+        std::uint32_t begin;
+        std::uint32_t end;
+    };
+
+    struct GroupWriteCtx
+    {
+        GroupWriteJob* jobs;
+    };
+
+    void run_group_write(void* opaque, std::uint32_t worker)
+    {
+        GroupWriteJob& job = static_cast<GroupWriteCtx*>(opaque)->jobs[worker];
+
+        for (std::uint32_t index = job.begin; index < job.end; ++index)
+        {
+            const std::uint32_t bin = group_bin(job.order[index].key, job.rank_of, job.stride);
+            GpuSpriteInstance& slot = job.dest[job.cursors[bin]++];
+            const SpriteInstance& sprite = job.sprites[index];
+
+            if (job.angles == nullptr)
+            {
+                write_instance(sprite, slot);
+            }
+            else
+            {
+                write_instance(sprite, job.angles[index].sine, job.angles[index].cosine, slot);
+            }
+        }
+    }
+
+    EPlace place_groups(const RenderScene& scene,
+                        const CameraMatrices& matrices,
+                        SpriteOrder* order,
+                        std::uint32_t ranges,
+                        CommandStream& out,
+                        EStatus& status)
+    {
+        if (ranges == 0u || ranges > k_group_cap)
+        {
+            return EPlace::Skip;
+        }
+
+        GroupScanJob scans[k_group_cap];
+
+        for (std::uint32_t worker = 0; worker < ranges; ++worker)
+        {
+            scans[worker].sprites = scene.sprites;
+            scans[worker].order = order;
+            scans[worker].begin = span_begin(worker, scene.sprite_count, ranges);
+            scans[worker].end = span_begin(worker + 1u, scene.sprite_count, ranges);
+        }
+
+        GroupScanCtx scan_ctx{scans};
+        worker_pool().run(ranges, run_group_scan, &scan_ctx);
+        GroupBits bits{};
+
+        if (!merge_groups(scans, ranges, bits))
+        {
+            return EPlace::Skip;
+        }
+
+        const std::uint32_t groups = count_group_bits(bits);
+
+        if (groups == 0u || groups > k_group_cap)
+        {
+            return EPlace::Skip;
+        }
+
+        const std::uint32_t stride = bits.max_material + 1u;
+        const std::uint32_t nbins = groups * stride;
+        const std::size_t row = static_cast<std::size_t>(nbins);
+        const std::size_t rows = static_cast<std::size_t>(ranges);
+
+        if (row > std::numeric_limits<std::size_t>::max() / rows / 3u)
+        {
+            status = EStatus::OutOfMemory;
+            return EPlace::Failed;
+        }
+
+        const std::size_t entries = rows * row * 3u + row;
+        std::uint32_t* block = static_cast<std::uint32_t*>(
+            thread_blocks().group_hist.ensure(entries * sizeof(std::uint32_t)));
+
+        if (block == nullptr)
+        {
+            status = EStatus::OutOfMemory;
+            return EPlace::Failed;
+        }
+
+        std::uint32_t* counts = block;
+        std::uint32_t* firsts = counts + rows * row;
+        std::uint32_t* cursors = firsts + rows * row;
+        std::uint32_t* totals = cursors + rows * row;
+        std::memset(counts, 0, rows * row * sizeof(std::uint32_t));
+        std::uint16_t rank_of[k_group_bits];
+        fill_group_ranks(bits, rank_of);
+        GroupCountJob count_jobs[k_group_cap];
+
+        for (std::uint32_t worker = 0; worker < ranges; ++worker)
+        {
+            count_jobs[worker].order = order;
+            count_jobs[worker].rank_of = rank_of;
+            count_jobs[worker].counts = counts + static_cast<std::size_t>(worker) * row;
+            count_jobs[worker].firsts = firsts + static_cast<std::size_t>(worker) * row;
+            count_jobs[worker].stride = stride;
+            count_jobs[worker].begin = scans[worker].begin;
+            count_jobs[worker].end = scans[worker].end;
+        }
+
+        GroupCountCtx count_ctx{count_jobs};
+        worker_pool().run(ranges, run_group_count, &count_ctx);
+        std::uint32_t packed = 0;
+        std::uint32_t batches = 0;
+
+        for (std::uint32_t bin = 0; bin < nbins; ++bin)
+        {
+            std::uint32_t within = 0;
+            bool saw = false;
+
+            for (std::uint32_t worker = 0; worker < ranges; ++worker)
+            {
+                const std::size_t slot = static_cast<std::size_t>(worker) * row + bin;
+                const std::uint32_t count = counts[slot];
+                cursors[slot] = packed + within;
+
+                if (count != 0u && !saw)
+                {
+                    totals[bin] = firsts[slot];
+                    saw = true;
+                }
+
+                within += count;
+            }
+
+            if (within != 0u)
+            {
+                ++batches;
+            }
+
+            firsts[bin] = saw ? totals[bin] : 0u;
+            totals[bin] = within;
+            packed += within;
+        }
+
+        if (batches > 65536u || batches > out.draw_capacity)
+        {
+            status = EStatus::OutOfCapacity;
+            return EPlace::Failed;
+        }
+
+        if (batches > 0u && out.draws == nullptr)
+        {
+            status = EStatus::InvalidArgument;
+            return EPlace::Failed;
+        }
+
+        const bool rotated = bits.any_rotation;
+
+        if (bits.bad_product)
+        {
+            status = EStatus::InvalidArgument;
+            return EPlace::Failed;
+        }
+
+        Angle* angles = nullptr;
+
+        if (rotated)
+        {
+            // A 32-bit size_t cannot hold every sprite count times the record size.
+            if constexpr (std::numeric_limits<std::uint32_t>::max() >
+                          (std::numeric_limits<std::size_t>::max() / sizeof(Angle)))
+            {
+                if (scene.sprite_count > std::numeric_limits<std::size_t>::max() / sizeof(Angle))
+                {
+                    status = EStatus::OutOfMemory;
+                    return EPlace::Failed;
+                }
+            }
+
+            angles = static_cast<Angle*>(thread_blocks().angles.ensure(
+                sizeof(Angle) * static_cast<std::size_t>(scene.sprite_count)));
+
+            if (angles == nullptr)
+            {
+                status = EStatus::OutOfMemory;
+                return EPlace::Failed;
+            }
+
+            GroupTrigJob trig_jobs[k_group_cap];
+
+            for (std::uint32_t worker = 0; worker < ranges; ++worker)
+            {
+                trig_jobs[worker].sprites = scene.sprites;
+                trig_jobs[worker].angles = angles;
+                trig_jobs[worker].begin = scans[worker].begin;
+                trig_jobs[worker].end = scans[worker].end;
+                trig_jobs[worker].finite = true;
+            }
+
+            GroupTrigCtx trig_ctx{trig_jobs};
+            worker_pool().run(ranges, run_group_trig, &trig_ctx);
+
+            for (std::uint32_t worker = 0; worker < ranges; ++worker)
+            {
+                if (!trig_jobs[worker].finite)
+                {
+                    status = EStatus::InvalidArgument;
+                    return EPlace::Failed;
+                }
+            }
+        }
+
+        LightGrid grid{};
+        status = prepare_light_grid(scene, out, grid);
+
+        if (status != EStatus::Ok)
+        {
+            return EPlace::Failed;
+        }
+
+        GroupWriteJob write_jobs[k_group_cap];
+
+        for (std::uint32_t worker = 0; worker < ranges; ++worker)
+        {
+            write_jobs[worker].sprites = scene.sprites;
+            write_jobs[worker].order = order;
+            write_jobs[worker].rank_of = rank_of;
+            write_jobs[worker].angles = angles;
+            write_jobs[worker].dest = out.instances;
+            write_jobs[worker].cursors = cursors + static_cast<std::size_t>(worker) * row;
+            write_jobs[worker].stride = stride;
+            write_jobs[worker].begin = scans[worker].begin;
+            write_jobs[worker].end = scans[worker].end;
+        }
+
+        GroupWriteCtx write_ctx{write_jobs};
+        worker_pool().run(ranges, run_group_write, &write_ctx);
+
+        std::uint32_t draw_index = 0;
+        std::uint32_t instance_cursor = 0;
+
+        for (std::uint32_t bit = 0; bit < k_group_bits; ++bit)
+        {
+            const std::uint64_t mask = std::uint64_t{1} << (bit & 63u);
+
+            if ((bits.word[bit >> 6] & mask) == 0u)
+            {
+                continue;
+            }
+
+            const std::uint32_t rank = rank_of[bit];
+
+            for (std::uint32_t material = 0; material < stride; ++material)
+            {
+                const std::uint32_t bin = rank * stride + material;
+
+                if (totals[bin] == 0u)
+                {
+                    continue;
+                }
+
+                const std::uint32_t source = firsts[bin];
+                write_draw(order[source],
+                           scene.sprites[source],
+                           draw_index,
+                           instance_cursor,
+                           totals[bin],
+                           out.draws[draw_index]);
+                instance_cursor += totals[bin];
+                ++draw_index;
+            }
+        }
+
+        write_frame(scene, matrices, batches, ranges, grid, out);
+        return EPlace::Done;
+    }
 } // namespace
 
 namespace rf::core
@@ -1829,6 +2432,23 @@ namespace rf::core
             write_axis_draws(scene, store.data, bins, out);
             write_frame(scene, matrices, bins.batches, ranges_used, grid, out);
             return EStatus::Ok;
+        }
+
+        if (scene.sprite_count > 1u && store.data != nullptr)
+        {
+            EStatus placed = EStatus::Ok;
+            const EPlace place =
+                place_groups(scene, matrices, store.data, ranges_used, out, placed);
+
+            if (place == EPlace::Failed)
+            {
+                return placed;
+            }
+
+            if (place == EPlace::Done)
+            {
+                return EStatus::Ok;
+            }
         }
 
         if (scene.sprite_count > 1u)

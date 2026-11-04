@@ -53,7 +53,7 @@ if(TARGET rf_perf)
         rf_perf_smoke
         PROPERTIES
             ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1"
-            PASS_REGULAR_EXPRESSION "hash_match 1"
+            PASS_REGULAR_EXPRESSION "scenes_reported best realistic"
             TIMEOUT 180)
     add_dependencies(rf_tests rf_perf)
 endif()

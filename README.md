@@ -68,7 +68,7 @@ The GL loader sources `src/gl/generated/gl_functions.hpp` and `gl_functions.cpp`
 
 `rf_perf` times `rf::ecs::extract`, `build_commands`, and `submit` from outside the libraries. It is not a GoogleTest. It prints median and p95 milliseconds and does not fail when a run is slower than the budgets in `docs/design.md`. The scene, the hash check, and the report fields are specified there. CPU times are the numbers to compare. A llvmpipe submit time is not the GPU budget.
 
-`RF_BUILD_PERF` defaults to ON. `-DRF_BUILD_PERF=OFF` omits the executable. The smoke test `rf_perf_smoke` runs `rf_perf --sprites 8 --warmup 1 --samples 2` and checks `hash_match 1`. It does not check milliseconds. Submit in that smoke needs `DISPLAY` (Xvfb is enough). With no display the CPU sections still run and submit is skipped.
+`RF_BUILD_PERF` defaults to ON. `-DRF_BUILD_PERF=OFF` omits the executable. The smoke test `rf_perf_smoke` runs `rf_perf --sprites 8 --warmup 1 --samples 2` and checks `scenes_reported best realistic`. It does not check milliseconds. Submit in that smoke needs `DISPLAY` (Xvfb is enough). With no display the CPU sections still run and submit is skipped. `--scene best`, `--scene realistic`, or `--scene both` selects the report. The default is both.
 
 Measure a Release build:
 

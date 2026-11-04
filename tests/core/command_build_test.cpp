@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -1210,6 +1211,173 @@ TEST(CommandBuild, axis_aligned_non_finite_product_leaves_stream)
     scene.sprites[5].width = 1.0e30f;
     scene.bind();
     StreamBuf storage(1, 8);
+    mark(storage.stream);
+    storage.instances[0].world_tx = 42.0f;
+    const rf::core::CommandStream before = storage.stream;
+    EXPECT_EQ(build_at(scene.scene, 4u, storage.stream), rf::core::EStatus::InvalidArgument);
+    expect_unchanged(before, storage.stream);
+    EXPECT_EQ(bits(storage.instances[0].world_tx), bits(42.0f));
+}
+
+namespace
+{
+    std::uint32_t pipeline_of(rf::core::EBlendMode blend)
+    {
+        if (blend == rf::core::EBlendMode::Alpha)
+        {
+            return 1u;
+        }
+
+        if (blend == rf::core::EBlendMode::Premultiplied)
+        {
+            return 2u;
+        }
+
+        return 0u;
+    }
+
+    void expect_stable_instance_order(const SceneBuf& scene, const rf::core::CommandStream& stream)
+    {
+        struct Keyed
+        {
+            std::uint32_t index;
+            rf::core::SpriteKey key;
+
+            bool operator<(const Keyed& other) const
+            {
+                return key < other.key;
+            }
+        };
+
+        std::vector<Keyed> order(scene.sprites.size());
+
+        for (std::uint32_t index = 0; index < order.size(); ++index)
+        {
+            const rf::core::SpriteInstance& sprite = scene.sprites[index];
+            const rf::core::EBlendMode blend = scene.materials[sprite.material.index].blend;
+            order[index].index = index;
+            ASSERT_EQ(rf::core::sprite_key(sprite, blend, pipeline_of(blend), order[index].key),
+                      rf::core::EStatus::Ok);
+        }
+
+        std::stable_sort(order.begin(), order.end());
+        ASSERT_EQ(stream.instance_count, order.size());
+
+        for (std::uint32_t index = 0; index < order.size(); ++index)
+        {
+            const rf::core::GpuSpriteInstance expected =
+                expected_instance(scene.sprites[order[index].index]);
+            const rf::core::GpuSpriteInstance& got = stream.instances[index];
+            EXPECT_EQ(bits(got.world_xx), bits(expected.world_xx)) << index;
+            EXPECT_EQ(bits(got.world_xy), bits(expected.world_xy)) << index;
+            EXPECT_EQ(bits(got.world_yx), bits(expected.world_yx)) << index;
+            EXPECT_EQ(bits(got.world_yy), bits(expected.world_yy)) << index;
+            EXPECT_EQ(bits(got.world_tx), bits(expected.world_tx)) << index;
+            EXPECT_EQ(bits(got.world_ty), bits(expected.world_ty)) << index;
+        }
+
+        std::uint32_t cursor = 0;
+        std::uint32_t draw_index = 0;
+
+        while (cursor < order.size())
+        {
+            const std::uint64_t hi = order[cursor].key.hi;
+            const std::uint32_t begin = cursor;
+            ++cursor;
+
+            while (cursor < order.size() && order[cursor].key.hi == hi)
+            {
+                ++cursor;
+            }
+
+            ASSERT_LT(draw_index, stream.draw_count);
+            EXPECT_EQ(stream.draws[draw_index].first_instance, begin);
+            EXPECT_EQ(stream.draws[draw_index].instance_count, cursor - begin);
+            ++draw_index;
+        }
+
+        EXPECT_EQ(draw_index, stream.draw_count);
+    }
+} // namespace
+
+TEST(CommandBuild, grouped_bins_match_stable_order)
+{
+    SceneBuf scene;
+    scene.scene.camera = empty_camera();
+    scene.materials.push_back(material(rf::core::EBlendMode::Opaque));
+    scene.materials.push_back(material(rf::core::EBlendMode::Opaque));
+    scene.materials.push_back(material(rf::core::EBlendMode::Alpha));
+    scene.materials.push_back(material(rf::core::EBlendMode::Premultiplied));
+    constexpr std::uint32_t k_count = 80;
+    const std::uint32_t materials[] = {0u, 2u, 3u};
+
+    for (std::uint32_t index = 0; index < k_count; ++index)
+    {
+        rf::core::SpriteInstance sprite =
+            sprite_at(materials[index % 3u], index + 1u, static_cast<float>(index));
+        sprite.layer = (index % 3u) * 2u;
+        sprite.rotation = (index % 2u) == 0u ? 0.0f : 0.15f * static_cast<float>(index + 1u);
+        scene.sprites.push_back(sprite);
+    }
+
+    scene.bind();
+    StreamBuf one(k_count, k_count);
+    ASSERT_EQ(build_at(scene.scene, 1u, one.stream), rf::core::EStatus::Ok);
+    expect_stable_instance_order(scene, one.stream);
+    EXPECT_EQ(one.stream.stats.ranges_used, 1u);
+    const std::uint32_t thread_counts[] = {2u, 3u, 4u, 8u, 17u};
+
+    for (const std::uint32_t threads : thread_counts)
+    {
+        StreamBuf built(k_count, k_count);
+        ASSERT_EQ(build_at(scene.scene, threads, built.stream), rf::core::EStatus::Ok);
+        expect_same_commands(one.stream, built.stream);
+        EXPECT_EQ(built.stream.stats.ranges_used, threads);
+    }
+
+    SceneBuf flat;
+    flat.scene.camera = empty_camera();
+    flat.materials.push_back(material(rf::core::EBlendMode::Opaque));
+    flat.materials.push_back(material(rf::core::EBlendMode::Opaque));
+    flat.materials.push_back(material(rf::core::EBlendMode::Alpha));
+
+    for (std::uint32_t index = 0; index < 32u; ++index)
+    {
+        rf::core::SpriteInstance sprite = sprite_at(index % 2u == 0u ? 0u : 2u, index + 1u, 1.0f);
+        sprite.layer = index % 2u == 0u ? 0u : 3u;
+        flat.sprites.push_back(sprite);
+    }
+
+    flat.bind();
+    StreamBuf flat_one(32u, 32u);
+    StreamBuf flat_eight(32u, 32u);
+    ASSERT_EQ(build_at(flat.scene, 1u, flat_one.stream), rf::core::EStatus::Ok);
+    ASSERT_EQ(build_at(flat.scene, 8u, flat_eight.stream), rf::core::EStatus::Ok);
+    expect_stable_instance_order(flat, flat_one.stream);
+    expect_same_commands(flat_one.stream, flat_eight.stream);
+    EXPECT_GT(flat_one.stream.draw_count, 1u);
+}
+
+TEST(CommandBuild, grouped_rotation_product_leaves_stream)
+{
+    SceneBuf scene;
+    scene.scene.camera = empty_camera();
+    scene.materials.push_back(material(rf::core::EBlendMode::Opaque));
+    scene.materials.push_back(material(rf::core::EBlendMode::Alpha));
+
+    for (std::uint32_t index = 0; index < 8u; ++index)
+    {
+        rf::core::SpriteInstance sprite =
+            sprite_at(index % 2u, index + 1u, static_cast<float>(index));
+        sprite.layer = index % 2u;
+        sprite.rotation = 0.2f;
+        scene.sprites.push_back(sprite);
+    }
+
+    scene.sprites[5].scale_x = 1.0e30f;
+    scene.sprites[5].width = 1.0e30f;
+    scene.bind();
+    StreamBuf storage(8, 8);
     mark(storage.stream);
     storage.instances[0].world_tx = 42.0f;
     const rf::core::CommandStream before = storage.stream;

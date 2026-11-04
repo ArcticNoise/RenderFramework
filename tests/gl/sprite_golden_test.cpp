@@ -391,11 +391,13 @@ namespace
         ColorTarget& operator=(const ColorTarget&) = delete;
     };
 
+#if !defined(_WIN32)
     bool renderer_is_llvmpipe()
     {
         const auto* renderer = reinterpret_cast<const char*>(rf::gl::glGetString(k_renderer));
         return renderer != nullptr && std::strstr(renderer, "llvmpipe") != nullptr;
     }
+#endif
 } // namespace
 
 TEST(SpriteSubmit, light_type_and_stream_fields_are_not_hashed)

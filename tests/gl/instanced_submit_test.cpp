@@ -221,11 +221,13 @@ namespace
 #endif
     }
 
+#if !defined(_WIN32)
     bool renderer_is_llvmpipe()
     {
         const auto* renderer = reinterpret_cast<const char*>(rf::gl::glGetString(k_renderer));
         return renderer != nullptr && std::strstr(renderer, "llvmpipe") != nullptr;
     }
+#endif
 
     void expect_within_one(const std::vector<std::uint8_t>& got,
                            const std::vector<std::uint8_t>& reference)

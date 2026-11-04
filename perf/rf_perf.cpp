@@ -15,7 +15,9 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include "platform/win32_lean.hpp"
+#else
 #include <unistd.h>
 #endif
 
@@ -943,8 +945,18 @@ namespace
         dest[0] = '\0';
 
 #if defined(_WIN32)
-        const char* name = std::getenv("COMPUTERNAME");
-        copy_text(dest, dest_size, name != nullptr ? name : "unknown");
+        // getenv is C4996, and /WX turns that into C2220.
+        char name[256];
+        const DWORD written =
+            GetEnvironmentVariableA("COMPUTERNAME", name, static_cast<DWORD>(sizeof(name)));
+
+        if (written == 0 || written >= static_cast<DWORD>(sizeof(name)))
+        {
+            copy_text(dest, dest_size, "unknown");
+            return;
+        }
+
+        copy_text(dest, dest_size, name);
 #else
 
         if (gethostname(dest, dest_size) != 0)

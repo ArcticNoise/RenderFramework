@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -285,6 +286,33 @@ TEST(LightTile, spot_cones_include_the_forward_tile_only)
     ASSERT_EQ(inside.build(), rf::core::EStatus::Ok);
     EXPECT_TRUE(contains(inside.tiles[0], 0u));
     EXPECT_TRUE(contains(inside.tiles[1], 0u));
+}
+
+TEST(LightTile, spot_cone_on_a_tile_edge_matches_deterministic_bits)
+{
+    // The cone ray sits on this tile's corner. libm sine is 0x3d7297a4 and
+    // includes the tile. The polynomial sine is one ulp lower and misses it.
+    const float angle = std::bit_cast<float>(0x3d72bc01u);
+    float sine = 0.0f;
+    float cosine = 0.0f;
+    rf::core::deterministic_sincos(angle, sine, cosine);
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(sine), 0x3d7297a3u);
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(cosine), 0x3f7f8cf5u);
+
+    GridBuf storage(1);
+    storage.scene.camera.center_x = std::bit_cast<float>(0x3f5f8cf3u);
+    storage.scene.camera.center_y = std::bit_cast<float>(0x3e3ca5e8u);
+    storage.scene.camera.half_extent_y = std::bit_cast<float>(0x3dffffffu);
+    storage.scene.camera.aspect = std::bit_cast<float>(0x3f800001u);
+    storage.scene.camera.viewport_width = 128;
+    storage.scene.camera.viewport_height = 128;
+    storage.lights.push_back(spot_at(0.0f, 0.0f, 1.0f, 0.0f, 2.0f, angle));
+    ASSERT_EQ(storage.build(), rf::core::EStatus::Ok);
+    EXPECT_EQ(storage.stream.tiles_x, 1u);
+    EXPECT_EQ(storage.stream.tiles_y, 1u);
+    EXPECT_EQ(storage.stream.tile_count, 1u);
+    EXPECT_EQ(storage.tiles[0].count, 0u);
+    EXPECT_EQ(storage.stream.stats.clipped_lights, 0u);
 }
 
 TEST(LightTile, a_drop_is_counted_once_when_the_light_stays_in_another_tile)

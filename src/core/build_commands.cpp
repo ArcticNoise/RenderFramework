@@ -1136,7 +1136,9 @@ namespace
             return true;
         }
 
-        const float cosine = std::cos(light.outer_angle);
+        float sine = 0.0f;
+        float cosine = 0.0f;
+        rf::core::deterministic_sincos(light.outer_angle, sine, cosine);
         const float corners_x[4] = {box.min_x, box.max_x, box.min_x, box.max_x};
         const float corners_y[4] = {box.min_y, box.min_y, box.max_y, box.max_y};
 
@@ -1154,7 +1156,6 @@ namespace
             }
         }
 
-        const float sine = std::sin(light.outer_angle);
         const float left_x = ax * cosine - ay * sine;
         const float left_y = ax * sine + ay * cosine;
         const float right_x = ax * cosine + ay * sine;

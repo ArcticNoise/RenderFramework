@@ -40,7 +40,9 @@ else()
             -Werror
             -fno-exceptions
             -fno-rtti
-            -fno-fast-math)
+            -fno-fast-math
+            # /fp:precise does not fuse mul-add. A contracted product would fork hashed floats.
+            -ffp-contract=off)
 endif()
 
 # The Visual Studio generator turns the platform /EHsc into

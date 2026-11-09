@@ -68,7 +68,7 @@ The hash is FNV-1a 64. Offset basis `14695981039346656037`. Prime `1099511628211
 
 `ranges_used` is not in that layout. The capacities, the stream pointers, `viewport_*`, `material_count`, and `light_count` are not either.
 
-The libraries are compiled without `-ffast-math` and without `/fp:fast`. MSVC builds set `/fp:precise`. Orthographic matrix math is a straight-line function on the calling thread, not a parallel reduction, so the compiler is not invited to reassociate a sum.
+The libraries are compiled without `-ffast-math` and without `/fp:fast`. MSVC builds set `/fp:precise` and do not set `/fp:contract`. gcc and clang set `-ffp-contract=off`. A fused multiply-add is a different rounding from a multiply followed by an add, so contraction would fork `command_hash`. Orthographic matrix math is a straight-line function on the calling thread, not a parallel reduction, so the compiler is not invited to reassociate a sum.
 
 `build_commands` does not consult `std::thread::hardware_concurrency`. The caller passes `BuildDesc::thread_count`. Thread count `0` is `rf::core::EStatus::InvalidArgument`. ECS `WorldConfig::thread_count` is a different field: `0` means hardware concurrency, with a minimum of 1, and that field is the one `state_hash()` ignores.
 
@@ -252,9 +252,9 @@ None of these records has a default member initializer. Value-initialization zer
 
 `fill_sprites` and `extract` write `angle` as the `rotation` bits, including `-0` and non-finite values. They then write the pair:
 
-- `angle == 0`, which is also true for `-0`, stores `cos_angle = 1` and `sin_angle = +0`. The math library is not called.
-- A non-finite `angle` stores `cos_angle` and `sin_angle` as the quiet NaN `0x7fc00000`. The math library is not called.
-- Any other angle stores the math-library sine and cosine. Linux uses `sincosf`. Windows uses `std::sin` and `std::cos`.
+- `angle == 0`, which is also true for `-0`, stores `cos_angle = 1` and `sin_angle = +0`. Sine is not called.
+- A non-finite `angle` stores `cos_angle` and `sin_angle` as the quiet NaN `0x7fc00000`. Sine is not called.
+- Any other angle stores `deterministic_sincos`. That is a fixed polynomial on doubles (fdlibm coefficients, Cody-Waite reduction) using only `+`, `-`, and `*`. It does not call libm. For `|angle| <= 8192`, the absolute error against the platform `std::sin` and `std::cos` is at most `1e-6`. The bits are the same on MSVC and on gcc/clang.
 
 That pair is what the batching matrix multiplies. `build_commands` does not call sine or cosine for a sprite.
 
@@ -701,7 +701,7 @@ ty = y
 
 A rotation that compares equal to zero, including `-0`, uses `cos = 1` and `sin = 0` and does not call the math library. The products match that formula, including a non-finite product.
 
-When rotation is not zero, `sin` and `cos` run per sprite. `sincosf` may replace that pair when its bits match. `thread_count == 1` runs them on the caller. A greater count runs them on the worker that writes that sprite. They are not a cross-thread reduction. The same libm input must produce the same bits on a given platform. The hash contract is per platform and per compiler, not across MSVC and gcc. The 1-vs-N test runs inside one process. `Alpha` and `Premultiplied` share a pass and do not share a pipeline index, so they do not batch together.
+`build_commands` multiplies the stored pair. It does not call sine or cosine. The pair comes from `deterministic_sincos`, so the same scene has one `command_hash` on MSVC and on gcc/clang. `Alpha` and `Premultiplied` share a pass and do not share a pipeline index, so they do not batch together.
 
 GPU upload stays inside GL 4.1 core, because persistent mapped buffers (`glBufferStorage`, `GL_MAP_PERSISTENT_BIT`) are OpenGL 4.4 and are not part of the macOS 4.1 profile. The backend keeps one instance buffer per frame-ring slot, sized to that slot's instance capacity in 80-byte records. The slot is the newest open epoch modulo `frames_in_flight`, the same index `FrameRing::select` uses. `submit` copies the stream's `GpuSpriteInstance` prefix into that buffer with `glMapBufferRange` at byte offset 0, length `instance_count * 80`, and access `GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT`, then unmaps. `instance_count == 0` does not map. After a submit that mapped the slot, `glFenceSync` with `GL_SYNC_GPU_COMMANDS_COMPLETE` is stored on that slot. The next map of the slot waits with `glClientWaitSync` (`GL_SYNC_FLUSH_COMMANDS_BIT`, `GL_TIMEOUT_IGNORED`) and deletes the sync before writing. A wait that does not signal is `BackendFailure`. The CPU frame ring still refuses the slot while its epoch fence is open. `instance_count` equal to the device capacity maps the whole buffer. A larger count is `OutOfCapacity` and does not map. Instanced drawing is `glDrawArraysInstanced` (core since 3.1). The shaded sprite uses it on a four-vertex strip, one draw per command whose `instance_count` is greater than 0. No bindless textures, no SSBOs, no compute.
 

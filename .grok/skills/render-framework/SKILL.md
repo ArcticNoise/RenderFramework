@@ -138,7 +138,7 @@ One header per record. None has a default member initializer. Value-initializati
 | `SpriteColor` | `include/rf/core/sprite_color.hpp` | `float r, g, b, a` |
 | `SpriteBatchKey` | `include/rf/core/sprite_batch_key.hpp` | `layer`, `material_index`, `material_generation`, `entity_index`, `entity_generation` as `uint32_t` |
 
-`fill_sprites` and `extract` copy `angle` from `rotation`, including `-0` and non-finite values. `angle == 0`, including `-0`, stores `cos_angle = 1` and `sin_angle = +0` and does not call the math library. A non-finite angle stores both derived fields as the quiet NaN `0x7fc00000` and does not call the math library. Any other angle stores `sincosf` on Linux and `std::sin` / `std::cos` on Windows. `build_commands` multiplies that stored pair.
+`fill_sprites` and `extract` copy `angle` from `rotation`, including `-0` and non-finite values. `angle == 0`, including `-0`, stores `cos_angle = 1` and `sin_angle = +0` and does not call sine. A non-finite angle stores both derived fields as the quiet NaN `0x7fc00000` and does not call sine. Any other angle stores `deterministic_sincos`: a fixed double polynomial, no libm call. For `|angle| <= 8192` the absolute error against `std::sin` and `std::cos` is at most `1e-6`, and the bits match across MSVC and gcc/clang. `build_commands` multiplies that stored pair and does not call sine.
 
 ## Light type
 

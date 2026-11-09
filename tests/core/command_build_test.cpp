@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -276,8 +275,10 @@ namespace
     rf::core::GpuSpriteInstance expected_instance(const rf::core::SpriteInstance& sprite)
     {
         rf::core::GpuSpriteInstance instance{};
-        const float sine = std::sin(sprite.rotation);
-        const float cosine = std::cos(sprite.rotation);
+        rf::core::SpriteRotation rotation{};
+        rf::core::store_sprite_rotation(sprite.rotation, rotation);
+        const float sine = rotation.sin_angle;
+        const float cosine = rotation.cos_angle;
         instance.world_xx = canonical(sprite.scale_x * sprite.width * cosine);
         instance.world_xy = canonical(-sprite.scale_y * sprite.height * sine);
         instance.world_tx = canonical(sprite.x);

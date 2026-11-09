@@ -5,6 +5,7 @@ add_executable(
     core/material_sprite_test.cpp
     core/camera_matrices_test.cpp
     core/command_build_test.cpp
+    core/sprite_rotation_test.cpp
     core/light_tile_test.cpp
     core/frame_ring_test.cpp
     core/sort_key_test.cpp)
@@ -15,7 +16,8 @@ add_executable(
     rf_ecs_tests
     ecs/module_info_test.cpp
     ecs/late_system_test.cpp
-    ecs/extract_test.cpp)
+    ecs/extract_test.cpp
+    ecs/realistic_hash_test.cpp)
 target_link_libraries(rf_ecs_tests PRIVATE Rendering.ECS GTest::gtest_main rf_warnings)
 rf_msvc_no_exceptions(rf_ecs_tests)
 

@@ -140,4 +140,4 @@ Check: both scenes print one hash at thread counts 1, 4, and 8. The 1-vs-N comma
 
 The scene stores six caller-owned columns instead of an array of `SpriteInstance`. `fill_sprites` and `extract` write them. `angle` keeps the rotation bits. `cos_angle` and `sin_angle` are the pair the matrix multiplies, so `build_commands` does not call sine or cosine. Extract may fill those columns on more than one worker. The bytes match a serial fill, then the same entity order as before. Command bytes stay the task 18 hash and the task 21 realistic hash at 1 thread and at N.
 
-Check: `perf/rf_perf` prints `b17f1dabdbfdc97d` for the task 18 scene and `6587d497a7fbaef7` for the realistic scene, at thread counts 1, 4, and 8. The 1-vs-N command tests stay green. The run does not assert the 2 ms budget. The pull request records both medians.
+Check: `perf/rf_perf` prints `b17f1dabdbfdc97d` for the task 18 scene and `d9156494772777de` for the realistic scene, at thread counts 1, 4, and 8. The realistic value is the `deterministic_sincos` pair. The 1-vs-N command tests stay green. The run does not assert the 2 ms budget. The pull request records both medians.

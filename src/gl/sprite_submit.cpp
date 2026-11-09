@@ -2,7 +2,6 @@
 #include "gl_device_slots.hpp"
 
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <rf/core/EBlendMode.hpp>
 #include <rf/core/ELightType.hpp>
@@ -19,14 +18,6 @@
 namespace
 {
     constexpr std::uint32_t k_instance_stride = 80;
-    constexpr rf::gl::GLbitfield k_map_write = 0x0002;
-    constexpr rf::gl::GLbitfield k_map_invalidate_range = 0x0004;
-    constexpr rf::gl::GLbitfield k_map_unsynchronized = 0x0020;
-    constexpr rf::gl::GLenum k_sync_gpu_commands_complete = 0x9117;
-    constexpr rf::gl::GLbitfield k_sync_flush_commands = 0x00000001;
-    constexpr rf::gl::GLuint64 k_timeout_ignored = 0xFFFFFFFFFFFFFFFFull;
-    constexpr rf::gl::GLenum k_already_signaled = 0x911A;
-    constexpr rf::gl::GLenum k_condition_satisfied = 0x911C;
     constexpr std::uint32_t k_max_directional = rf::core::k_max_directional_lights;
     constexpr std::uint32_t k_max_point = rf::core::k_max_lights_per_tile;
     constexpr std::uint32_t k_tile_texels = 1 + rf::core::k_max_lights_per_tile * 3;
@@ -397,90 +388,36 @@ namespace
         }
     };
 
-    rf::core::EStatus wait_slot(void*& fence)
+    rf::core::EStatus upload_instances(std::uint32_t buffer_name,
+                                       std::uint32_t capacity,
+                                       const rf::core::GpuSpriteInstance* instances,
+                                       std::uint32_t count)
     {
-        if (fence == nullptr)
-        {
-            return rf::core::EStatus::Ok;
-        }
-
-        const auto sync = static_cast<rf::gl::GLsync>(fence);
-        const rf::gl::GLenum result =
-            rf::gl::glClientWaitSync(sync, k_sync_flush_commands, k_timeout_ignored);
-
-        if (result != k_already_signaled && result != k_condition_satisfied)
-        {
-            drain_errors();
-            return rf::core::EStatus::BackendFailure;
-        }
-
-        rf::gl::glDeleteSync(sync);
-        fence = nullptr;
-
-        if (drain_errors())
-        {
-            return rf::core::EStatus::BackendFailure;
-        }
-
-        return rf::core::EStatus::Ok;
-    }
-
-    rf::core::EStatus signal_slot(void*& fence)
-    {
-        const rf::gl::GLsync sync = rf::gl::glFenceSync(k_sync_gpu_commands_complete, 0);
-
-        if (sync == nullptr || drain_errors())
-        {
-            if (sync != nullptr)
-            {
-                rf::gl::glDeleteSync(sync);
-            }
-
-            drain_errors();
-            return rf::core::EStatus::BackendFailure;
-        }
-
-        fence = sync;
-        return rf::core::EStatus::Ok;
-    }
-
-    rf::core::EStatus map_instances(std::uint32_t buffer_name,
-                                    void*& fence,
-                                    const rf::core::GpuSpriteInstance* instances,
-                                    std::uint32_t count)
-    {
-        const rf::core::EStatus waited = wait_slot(fence);
-
-        if (waited != rf::core::EStatus::Ok)
-        {
-            return waited;
-        }
-
         rf::gl::glBindBuffer(k_array_buffer, buffer_name);
         const rf::gl::GLsizeiptr bytes =
             static_cast<rf::gl::GLsizeiptr>(static_cast<std::uint64_t>(count) * k_instance_stride);
-        void* mapped =
-            rf::gl::glMapBufferRange(k_array_buffer,
-                                     0,
-                                     bytes,
-                                     k_map_write | k_map_invalidate_range | k_map_unsynchronized);
+        const rf::gl::GLsizeiptr store = static_cast<rf::gl::GLsizeiptr>(
+            static_cast<std::uint64_t>(capacity) * k_instance_stride);
+        // Orphan the store the GPU may still be reading. GL 4.1 has no persistent map.
+        rf::gl::glBufferData(k_array_buffer, store, nullptr, k_dynamic_draw);
+        rf::gl::glBufferSubData(k_array_buffer, 0, bytes, instances);
 
-        if (mapped == nullptr || drain_errors())
-        {
-            drain_errors();
-            return rf::core::EStatus::BackendFailure;
-        }
-
-        std::memcpy(mapped, instances, static_cast<std::size_t>(bytes));
-        const rf::gl::GLboolean unmapped = rf::gl::glUnmapBuffer(k_array_buffer);
-
-        if (unmapped == 0 || drain_errors())
+        if (drain_errors())
         {
             drain_errors();
             return rf::core::EStatus::BackendFailure;
         }
 
         return rf::core::EStatus::Ok;
+    }
+
+    void enable_instance_attribs()
+    {
+        for (rf::gl::GLuint location = 0; location < 4; ++location)
+        {
+            rf::gl::glEnableVertexAttribArray(location);
+            rf::gl::glVertexAttribDivisor(location, 1);
+        }
     }
 
     void bind_attribs(std::uint32_t first_instance)
@@ -490,14 +427,12 @@ namespace
         for (rf::gl::GLuint location = 0; location < 4; ++location)
         {
             const auto offset = base + static_cast<std::uintptr_t>(location) * 16u;
-            rf::gl::glEnableVertexAttribArray(location);
             rf::gl::glVertexAttribPointer(location,
                                           4,
                                           k_float,
                                           0,
                                           static_cast<rf::gl::GLsizei>(k_instance_stride),
                                           reinterpret_cast<const void*>(offset));
-            rf::gl::glVertexAttribDivisor(location, 1);
         }
     }
 
@@ -916,9 +851,7 @@ void main()
                rf::gl::glDeleteVertexArrays != nullptr && rf::gl::glBindVertexArray != nullptr &&
                rf::gl::glGenBuffers != nullptr && rf::gl::glDeleteBuffers != nullptr &&
                rf::gl::glBindBuffer != nullptr && rf::gl::glBufferData != nullptr &&
-               rf::gl::glMapBufferRange != nullptr && rf::gl::glUnmapBuffer != nullptr &&
-               rf::gl::glFenceSync != nullptr && rf::gl::glClientWaitSync != nullptr &&
-               rf::gl::glDeleteSync != nullptr && rf::gl::glVertexAttribPointer != nullptr &&
+               rf::gl::glBufferSubData != nullptr && rf::gl::glVertexAttribPointer != nullptr &&
                rf::gl::glEnableVertexAttribArray != nullptr &&
                rf::gl::glVertexAttribDivisor != nullptr &&
                rf::gl::glDrawArraysInstanced != nullptr && rf::gl::glUseProgram != nullptr &&
@@ -928,11 +861,11 @@ void main()
                rf::gl::glActiveTexture != nullptr && rf::gl::glBindTexture != nullptr &&
                rf::gl::glGenTextures != nullptr && rf::gl::glDeleteTextures != nullptr &&
                rf::gl::glTexParameteri != nullptr && rf::gl::glTexImage2D != nullptr &&
-               rf::gl::glViewport != nullptr && rf::gl::glGetIntegerv != nullptr &&
-               rf::gl::glEnable != nullptr && rf::gl::glDisable != nullptr &&
-               rf::gl::glIsEnabled != nullptr && rf::gl::glBlendFunc != nullptr &&
-               rf::gl::glBlendFuncSeparate != nullptr && rf::gl::glColorMask != nullptr &&
-               rf::gl::glGetBooleanv != nullptr &&
+               rf::gl::glTexSubImage2D != nullptr && rf::gl::glViewport != nullptr &&
+               rf::gl::glGetIntegerv != nullptr && rf::gl::glEnable != nullptr &&
+               rf::gl::glDisable != nullptr && rf::gl::glIsEnabled != nullptr &&
+               rf::gl::glBlendFunc != nullptr && rf::gl::glBlendFuncSeparate != nullptr &&
+               rf::gl::glColorMask != nullptr && rf::gl::glGetBooleanv != nullptr &&
                rf::gl::glGetFramebufferAttachmentParameteriv != nullptr;
     }
 
@@ -988,6 +921,8 @@ void main()
         {
             rf::gl::glDeleteTextures(1, &tile_name_);
             tile_name_ = 0;
+            tile_width_ = 0;
+            tile_height_ = 0;
             touched = true;
         }
 
@@ -1336,20 +1271,48 @@ void main()
         return rf::core::EStatus::Ok;
     }
 
-    rf::core::EStatus GlDevice::check_draw_programs(const rf::core::CommandStream& stream) const
+    rf::core::EStatus GlDevice::check_draw_programs(const rf::core::CommandStream& stream)
     {
         drain_errors();
 
         for (std::uint32_t i = 0; i < stream.draw_count; ++i)
         {
-            const rf::core::PipelineHandle handle = stream.draws[i].pipeline;
+            PipelineSlot& slot = pipelines_[stream.draws[i].pipeline.index];
+
+            if (slot.locations_ready != 0)
+            {
+                continue;
+            }
+
             SpriteLocations locations{};
 
-            if (!fill_locations(pipelines_[handle.index].name, locations) || drain_errors())
+            if (!fill_locations(slot.name, locations) || drain_errors())
             {
                 drain_errors();
                 return rf::core::EStatus::BackendFailure;
             }
+
+            slot.loc_clip = locations.clip;
+            slot.loc_albedo = locations.albedo;
+            slot.loc_normal = locations.normal;
+            slot.loc_ambient = locations.ambient;
+            slot.loc_directional_count = locations.directional_count;
+            slot.loc_directional_dir = locations.directional_dir;
+            slot.loc_directional_color = locations.directional_color;
+            slot.loc_point_count = locations.point_count;
+            slot.loc_point_pos = locations.point_pos;
+            slot.loc_point_color = locations.point_color;
+            slot.loc_point_spot = locations.point_spot;
+            slot.loc_tile_lights = locations.tile_lights;
+            slot.loc_use_tiles = locations.use_tiles;
+            slot.loc_tiles_x = locations.tiles_x;
+            slot.loc_tiles_y = locations.tiles_y;
+            slot.loc_viewport_x = locations.viewport_x;
+            slot.loc_viewport_y = locations.viewport_y;
+            slot.loc_alpha_cutoff = locations.alpha_cutoff;
+            slot.loc_premultiply = locations.premultiply;
+            slot.loc_encode_srgb = locations.encode_srgb;
+            slot.locations_ready = 1;
         }
 
         return rf::core::EStatus::Ok;
@@ -1358,8 +1321,9 @@ void main()
     rf::core::EStatus GlDevice::prepare_tiles(const rf::core::CommandStream& stream)
     {
         if (rf::gl::glGenTextures == nullptr || rf::gl::glBindTexture == nullptr ||
-            rf::gl::glTexImage2D == nullptr || rf::gl::glTexParameteri == nullptr ||
-            rf::gl::glDeleteTextures == nullptr || rf::gl::glGetIntegerv == nullptr)
+            rf::gl::glTexImage2D == nullptr || rf::gl::glTexSubImage2D == nullptr ||
+            rf::gl::glTexParameteri == nullptr || rf::gl::glDeleteTextures == nullptr ||
+            rf::gl::glGetIntegerv == nullptr)
         {
             return rf::core::EStatus::BackendFailure;
         }
@@ -1371,13 +1335,24 @@ void main()
 
         const std::uint32_t width = stream.tile_count == 0 ? 1u : k_tile_texels;
         const std::uint32_t height = stream.tile_count == 0 ? 1u : stream.tile_count;
-        rf::gl::GLint max_size = 0;
-        rf::gl::glGetIntegerv(k_max_texture_size, &max_size);
 
-        if (drain_errors() || max_size <= 0 || width > static_cast<std::uint32_t>(max_size) ||
-            height > static_cast<std::uint32_t>(max_size))
+        if (max_texture_size_ < 0)
         {
-            drain_errors();
+            rf::gl::GLint max_size = 0;
+            rf::gl::glGetIntegerv(k_max_texture_size, &max_size);
+
+            if (drain_errors() || max_size <= 0)
+            {
+                drain_errors();
+                return rf::core::EStatus::BackendFailure;
+            }
+
+            max_texture_size_ = max_size;
+        }
+
+        if (width > static_cast<std::uint32_t>(max_texture_size_) ||
+            height > static_cast<std::uint32_t>(max_texture_size_))
+        {
             return rf::core::EStatus::BackendFailure;
         }
 
@@ -1413,59 +1388,86 @@ void main()
 
         rf::gl::GLint previous = 0;
         rf::gl::glGetIntegerv(k_texture_binding_2d, &previous);
-        rf::gl::GLuint name = 0;
-        rf::gl::glGenTextures(1, &name);
+        const bool reuse = tile_name_ != 0;
 
-        if (name == 0 || drain_errors())
+        if (!reuse)
         {
-            if (name != 0)
+            rf::gl::GLuint name = 0;
+            rf::gl::glGenTextures(1, &name);
+
+            if (name == 0 || drain_errors())
             {
-                rf::gl::glDeleteTextures(1, &name);
+                if (name != 0)
+                {
+                    rf::gl::glDeleteTextures(1, &name);
+                }
+
+                rf::gl::glBindTexture(k_texture_2d, static_cast<rf::gl::GLuint>(previous));
+                drain_errors();
+                return rf::core::EStatus::BackendFailure;
             }
 
-            rf::gl::glBindTexture(k_texture_2d, static_cast<rf::gl::GLuint>(previous));
-            drain_errors();
-            return rf::core::EStatus::BackendFailure;
+            tile_name_ = name;
+            rf::gl::glBindTexture(k_texture_2d, name);
+            rf::gl::glTexParameteri(k_texture_2d,
+                                    k_texture_min_filter,
+                                    static_cast<rf::gl::GLint>(k_nearest));
+            rf::gl::glTexParameteri(k_texture_2d,
+                                    k_texture_mag_filter,
+                                    static_cast<rf::gl::GLint>(k_nearest));
+            rf::gl::glTexParameteri(k_texture_2d,
+                                    k_texture_wrap_s,
+                                    static_cast<rf::gl::GLint>(k_clamp_to_edge));
+            rf::gl::glTexParameteri(k_texture_2d,
+                                    k_texture_wrap_t,
+                                    static_cast<rf::gl::GLint>(k_clamp_to_edge));
+        }
+        else
+        {
+            rf::gl::glBindTexture(k_texture_2d, tile_name_);
         }
 
-        rf::gl::glBindTexture(k_texture_2d, name);
-        rf::gl::glTexParameteri(k_texture_2d,
-                                k_texture_min_filter,
-                                static_cast<rf::gl::GLint>(k_nearest));
-        rf::gl::glTexParameteri(k_texture_2d,
-                                k_texture_mag_filter,
-                                static_cast<rf::gl::GLint>(k_nearest));
-        rf::gl::glTexParameteri(k_texture_2d,
-                                k_texture_wrap_s,
-                                static_cast<rf::gl::GLint>(k_clamp_to_edge));
-        rf::gl::glTexParameteri(k_texture_2d,
-                                k_texture_wrap_t,
-                                static_cast<rf::gl::GLint>(k_clamp_to_edge));
-        rf::gl::glTexImage2D(k_texture_2d,
-                             0,
-                             static_cast<rf::gl::GLint>(k_rgba32f),
-                             static_cast<rf::gl::GLsizei>(width),
-                             static_cast<rf::gl::GLsizei>(height),
-                             0,
-                             k_rgba,
-                             k_float,
-                             texels.data());
+        if (reuse && width == tile_width_ && height == tile_height_)
+        {
+            rf::gl::glTexSubImage2D(k_texture_2d,
+                                    0,
+                                    0,
+                                    0,
+                                    static_cast<rf::gl::GLsizei>(width),
+                                    static_cast<rf::gl::GLsizei>(height),
+                                    k_rgba,
+                                    k_float,
+                                    texels.data());
+        }
+        else
+        {
+            rf::gl::glTexImage2D(k_texture_2d,
+                                 0,
+                                 static_cast<rf::gl::GLint>(k_rgba32f),
+                                 static_cast<rf::gl::GLsizei>(width),
+                                 static_cast<rf::gl::GLsizei>(height),
+                                 0,
+                                 k_rgba,
+                                 k_float,
+                                 texels.data());
+        }
+
         rf::gl::glBindTexture(k_texture_2d, static_cast<rf::gl::GLuint>(previous));
 
         if (drain_errors())
         {
-            rf::gl::glDeleteTextures(1, &name);
+            if (!reuse)
+            {
+                rf::gl::glDeleteTextures(1, &tile_name_);
+                tile_name_ = 0;
+            }
+
             drain_errors();
             return rf::core::EStatus::BackendFailure;
         }
 
-        if (tile_name_ != 0)
-        {
-            rf::gl::glDeleteTextures(1, &tile_name_);
-            drain_errors();
-        }
-
-        tile_name_ = name;
+        tile_width_ = width;
+        tile_height_ = height;
         return rf::core::EStatus::Ok;
     }
 
@@ -1529,23 +1531,22 @@ void main()
         }
 
         rf::gl::glBindVertexArray(quad_array_);
-        bool uploaded = false;
 
         if (stream.instance_count > 0)
         {
-            const rf::core::EStatus mapped = map_instances(instance_names_[slot],
-                                                           instance_fences_[slot],
-                                                           stream.instances,
-                                                           stream.instance_count);
+            const rf::core::EStatus uploaded = upload_instances(instance_names_[slot],
+                                                                instance_capacity_,
+                                                                stream.instances,
+                                                                stream.instance_count);
 
-            if (mapped != rf::core::EStatus::Ok)
+            if (uploaded != rf::core::EStatus::Ok)
             {
                 guard.restore();
                 drain_errors();
-                return mapped;
+                return uploaded;
             }
 
-            uploaded = true;
+            enable_instance_attribs();
         }
 
         float ambient[3] = {};
@@ -1566,7 +1567,13 @@ void main()
                     point_spot,
                     point_count);
 
-        rf::core::EStatus draw_status = rf::core::EStatus::Ok;
+        rf::gl::glActiveTexture(k_texture0 + 2);
+        rf::gl::glBindTexture(k_texture_2d, tile_name_);
+
+        std::uint32_t bound_program = 0;
+        std::uint32_t bound_albedo = 0;
+        std::uint32_t bound_normal = 0;
+        std::uint32_t bound_first = 0xffffffffu;
 
         for (std::uint32_t draw_index = 0; draw_index < stream.draw_count; ++draw_index)
         {
@@ -1577,86 +1584,98 @@ void main()
                 continue;
             }
 
+            const PipelineSlot& program = pipelines_[draw.pipeline.index];
             const rf::core::MaterialDesc& material = stream.materials[draw.material.index];
-            const rf::core::EBlendMode blend =
-                static_cast<rf::core::EBlendMode>(pipelines_[draw.pipeline.index].blend);
-            SpriteLocations locations{};
-            fill_locations(pipelines_[draw.pipeline.index].name, locations);
-            rf::gl::glUseProgram(pipelines_[draw.pipeline.index].name);
-            rf::gl::glUniformMatrix4fv(locations.clip, 1, 0, stream.camera.clip);
-            rf::gl::glUniform3fv(locations.ambient, 1, ambient);
-            rf::gl::glUniform1i(locations.directional_count,
-                                static_cast<rf::gl::GLint>(directional_count));
-            rf::gl::glUniform4fv(locations.directional_dir, k_max_directional, directional_dir);
-            rf::gl::glUniform4fv(locations.directional_color, k_max_directional, directional_color);
-            rf::gl::glUniform1i(locations.point_count, static_cast<rf::gl::GLint>(point_count));
-            rf::gl::glUniform4fv(locations.point_pos, k_max_point, point_pos);
-            rf::gl::glUniform4fv(locations.point_color, k_max_point, point_color);
-            rf::gl::glUniform4fv(locations.point_spot, k_max_point, point_spot);
-            rf::gl::glUniform1i(locations.tile_lights, 2);
-            rf::gl::glUniform1i(locations.use_tiles, stream.tile_count > 0 ? 1 : 0);
-            rf::gl::glUniform1i(locations.tiles_x, static_cast<rf::gl::GLint>(stream.tiles_x));
-            rf::gl::glUniform1i(locations.tiles_y, static_cast<rf::gl::GLint>(stream.tiles_y));
-            rf::gl::glUniform1i(locations.viewport_x,
-                                static_cast<rf::gl::GLint>(stream.viewport_x));
-            rf::gl::glUniform1i(locations.viewport_y,
-                                static_cast<rf::gl::GLint>(stream.viewport_y));
-            rf::gl::glUniform1i(locations.albedo, 0);
-            rf::gl::glUniform1i(locations.normal, 1);
-            rf::gl::glUniform1f(locations.alpha_cutoff, material.alpha_cutoff);
-            rf::gl::glUniform1i(locations.premultiply,
-                                blend == rf::core::EBlendMode::Premultiplied ? 1 : 0);
-            rf::gl::glUniform1i(locations.encode_srgb, encode ? 1 : 0);
+            const rf::core::EBlendMode blend = static_cast<rf::core::EBlendMode>(program.blend);
+
+            if (program.name != bound_program)
+            {
+                rf::gl::glUseProgram(program.name);
+                rf::gl::glUniformMatrix4fv(program.loc_clip, 1, 0, stream.camera.clip);
+                rf::gl::glUniform3fv(program.loc_ambient, 1, ambient);
+                rf::gl::glUniform1i(program.loc_directional_count,
+                                    static_cast<rf::gl::GLint>(directional_count));
+                rf::gl::glUniform4fv(program.loc_directional_dir,
+                                     k_max_directional,
+                                     directional_dir);
+                rf::gl::glUniform4fv(program.loc_directional_color,
+                                     k_max_directional,
+                                     directional_color);
+                rf::gl::glUniform1i(program.loc_point_count,
+                                    static_cast<rf::gl::GLint>(point_count));
+                rf::gl::glUniform4fv(program.loc_point_pos, k_max_point, point_pos);
+                rf::gl::glUniform4fv(program.loc_point_color, k_max_point, point_color);
+                rf::gl::glUniform4fv(program.loc_point_spot, k_max_point, point_spot);
+                rf::gl::glUniform1i(program.loc_tile_lights, 2);
+                rf::gl::glUniform1i(program.loc_use_tiles, stream.tile_count > 0 ? 1 : 0);
+                rf::gl::glUniform1i(program.loc_tiles_x,
+                                    static_cast<rf::gl::GLint>(stream.tiles_x));
+                rf::gl::glUniform1i(program.loc_tiles_y,
+                                    static_cast<rf::gl::GLint>(stream.tiles_y));
+                rf::gl::glUniform1i(program.loc_viewport_x,
+                                    static_cast<rf::gl::GLint>(stream.viewport_x));
+                rf::gl::glUniform1i(program.loc_viewport_y,
+                                    static_cast<rf::gl::GLint>(stream.viewport_y));
+                rf::gl::glUniform1i(program.loc_albedo, 0);
+                rf::gl::glUniform1i(program.loc_normal, 1);
+                rf::gl::glUniform1i(program.loc_premultiply,
+                                    blend == rf::core::EBlendMode::Premultiplied ? 1 : 0);
+                rf::gl::glUniform1i(program.loc_encode_srgb, encode ? 1 : 0);
+
+                if (blend == rf::core::EBlendMode::Opaque)
+                {
+                    rf::gl::glDisable(k_blend);
+                }
+                else if (blend == rf::core::EBlendMode::Alpha)
+                {
+                    rf::gl::glEnable(k_blend);
+                    rf::gl::glBlendFunc(k_src_alpha, k_one_minus_src_alpha);
+                }
+                else
+                {
+                    rf::gl::glEnable(k_blend);
+                    rf::gl::glBlendFunc(k_one, k_one_minus_src_alpha);
+                }
+
+                bound_program = program.name;
+            }
+
+            rf::gl::glUniform1f(program.loc_alpha_cutoff, material.alpha_cutoff);
 
             const rf::gl::GLuint albedo = material.albedo.generation == 0
                                               ? white_name_
                                               : textures_[material.albedo.index].name;
-            rf::gl::glActiveTexture(k_texture0);
-            rf::gl::glBindTexture(k_texture_2d, albedo);
-            rf::gl::glActiveTexture(k_texture0 + 1);
-            rf::gl::glBindTexture(k_texture_2d, textures_[material.normal.index].name);
-            rf::gl::glActiveTexture(k_texture0 + 2);
-            rf::gl::glBindTexture(k_texture_2d, tile_name_);
+            const rf::gl::GLuint normal = textures_[material.normal.index].name;
 
-            if (blend == rf::core::EBlendMode::Opaque)
+            if (albedo != bound_albedo)
             {
-                rf::gl::glDisable(k_blend);
-            }
-            else if (blend == rf::core::EBlendMode::Alpha)
-            {
-                rf::gl::glEnable(k_blend);
-                rf::gl::glBlendFunc(k_src_alpha, k_one_minus_src_alpha);
-            }
-            else
-            {
-                rf::gl::glEnable(k_blend);
-                rf::gl::glBlendFunc(k_one, k_one_minus_src_alpha);
+                rf::gl::glActiveTexture(k_texture0);
+                rf::gl::glBindTexture(k_texture_2d, albedo);
+                bound_albedo = albedo;
             }
 
-            bind_attribs(draw.first_instance);
+            if (normal != bound_normal)
+            {
+                rf::gl::glActiveTexture(k_texture0 + 1);
+                rf::gl::glBindTexture(k_texture_2d, normal);
+                bound_normal = normal;
+            }
+
+            if (draw.first_instance != bound_first)
+            {
+                bind_attribs(draw.first_instance);
+                bound_first = draw.first_instance;
+            }
+
             rf::gl::glDrawArraysInstanced(k_triangle_strip,
                                           0,
                                           4,
                                           static_cast<rf::gl::GLsizei>(draw.instance_count));
-
-            if (drain_errors())
-            {
-                draw_status = rf::core::EStatus::BackendFailure;
-                break;
-            }
-        }
-
-        rf::core::EStatus fence_status = rf::core::EStatus::Ok;
-
-        if (uploaded)
-        {
-            fence_status = signal_slot(instance_fences_[slot]);
         }
 
         guard.restore();
 
-        if (draw_status != rf::core::EStatus::Ok || fence_status != rf::core::EStatus::Ok ||
-            drain_errors())
+        if (drain_errors())
         {
             drain_errors();
             return rf::core::EStatus::BackendFailure;

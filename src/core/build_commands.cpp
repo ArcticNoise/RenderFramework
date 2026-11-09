@@ -34,6 +34,12 @@
 #include <thread>
 #include <vector>
 
+#if defined(_MSC_VER)
+#define RF_HOT __forceinline
+#else
+#define RF_HOT
+#endif
+
 namespace
 {
     using rf::core::Camera;
@@ -73,7 +79,7 @@ namespace
         std::uint32_t entity_generation = 0;
     };
 
-    HotSprite load_hot(const RenderScene& scene, std::uint32_t index)
+    RF_HOT HotSprite load_hot(const RenderScene& scene, std::uint32_t index)
     {
         const rf::core::SpritePosition& position = scene.positions[index];
         const rf::core::SpriteSize& size = scene.sizes[index];
@@ -366,17 +372,16 @@ namespace
         GpuSpriteInstance* data = nullptr;
     };
 
-    float canonical_float(float value)
+    // +0 and -0 collapse to +0. Every other bit pattern stays. A branch on
+    // == 0 blocks the MSVC vectorizer; the shift is the same test.
+    RF_HOT float canonical_float(float value)
     {
-        if (value == 0.0f)
-        {
-            return 0.0f;
-        }
-
-        return value;
+        const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+        const std::uint32_t mask = ((bits << 1) == 0u) ? 0u : 0xffffffffu;
+        return std::bit_cast<float>(bits & mask);
     }
 
-    bool finite_float(float value)
+    RF_HOT bool finite_float(float value)
     {
         const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
         return (bits & 0x7f800000u) != 0x7f800000u;
@@ -405,7 +410,9 @@ namespace
         return EStatus::InvalidArgument;
     }
 
-    EStatus evaluate_sprite(const RenderScene& scene, const HotSprite& sprite, SpriteKey& key)
+    RF_HOT EStatus evaluate_sprite(const RenderScene& scene,
+                                   const HotSprite& sprite,
+                                   SpriteKey& key)
     {
         const float fields[] = {
             sprite.x,
@@ -1421,27 +1428,45 @@ namespace
         std::uint32_t end;
     };
 
-    void write_axis_at(const RenderScene& scene, std::uint32_t index, GpuSpriteInstance& instance)
+    RF_HOT void write_axis_at(const RenderScene& scene,
+                              std::uint32_t index,
+                              GpuSpriteInstance& instance)
     {
         const rf::core::SpritePosition& position = scene.positions[index];
         const rf::core::SpriteSize& size = scene.sizes[index];
         const rf::core::SpriteRotation& rotation = scene.rotations[index];
         const rf::core::SpriteUv& uv = scene.uvs[index];
         const rf::core::SpriteColor& color = scene.colors[index];
-        instance.world_xx = canonical_float(size.scale_x * size.width * rotation.cos_angle);
-        instance.world_xy = canonical_float(-size.scale_y * size.height * rotation.sin_angle);
-        instance.world_tx = canonical_float(position.x);
-        instance.world_yx = canonical_float(size.scale_x * size.width * rotation.sin_angle);
-        instance.world_yy = canonical_float(size.scale_y * size.height * rotation.cos_angle);
-        instance.world_ty = canonical_float(position.y);
-        instance.u0 = canonical_float(uv.u0);
-        instance.v0 = canonical_float(uv.v0);
-        instance.u1 = canonical_float(uv.u1);
-        instance.v1 = canonical_float(uv.v1);
-        instance.color_r = canonical_float(color.r);
-        instance.color_g = canonical_float(color.g);
-        instance.color_b = canonical_float(color.b);
-        instance.color_a = canonical_float(color.a);
+        const float scale_x = size.scale_x;
+        const float scale_y = size.scale_y;
+        const float width = size.width;
+        const float height = size.height;
+        const float cos_angle = rotation.cos_angle;
+        const float sin_angle = rotation.sin_angle;
+        const float x = position.x;
+        const float y = position.y;
+        const float u0 = uv.u0;
+        const float v0 = uv.v0;
+        const float u1 = uv.u1;
+        const float v1 = uv.v1;
+        const float red = color.r;
+        const float green = color.g;
+        const float blue = color.b;
+        const float alpha = color.a;
+        instance.world_xx = canonical_float(scale_x * width * cos_angle);
+        instance.world_xy = canonical_float(-scale_y * height * sin_angle);
+        instance.world_tx = canonical_float(x);
+        instance.world_yx = canonical_float(scale_x * width * sin_angle);
+        instance.world_yy = canonical_float(scale_y * height * cos_angle);
+        instance.world_ty = canonical_float(y);
+        instance.u0 = canonical_float(u0);
+        instance.v0 = canonical_float(v0);
+        instance.u1 = canonical_float(u1);
+        instance.v1 = canonical_float(v1);
+        instance.color_r = canonical_float(red);
+        instance.color_g = canonical_float(green);
+        instance.color_b = canonical_float(blue);
+        instance.color_a = canonical_float(alpha);
         instance.normal_scale = 1.0f;
         instance.pad0 = 0.0f;
         instance.pad1 = 0.0f;
@@ -1772,7 +1797,6 @@ namespace
         std::uint64_t first_lo;
         std::uint64_t last_lo;
         bool wide;
-        bool any_rotation;
         bool bad_product;
         bool lo_sorted;
         bool saw;
@@ -1789,7 +1813,15 @@ namespace
     {
         if (sprite.rotation != 0.0f)
         {
-            bits.any_rotation = true;
+            const float xx = sprite.scale_x * sprite.width * sprite.cos_angle;
+            const float xy = -sprite.scale_y * sprite.height * sprite.sin_angle;
+            const float yx = sprite.scale_x * sprite.width * sprite.sin_angle;
+            const float yy = sprite.scale_y * sprite.height * sprite.cos_angle;
+
+            if (!finite_float(xx) || !finite_float(xy) || !finite_float(yx) || !finite_float(yy))
+            {
+                bits.bad_product = true;
+            }
         }
         else if (!finite_float(sprite.scale_x * sprite.width) ||
                  !finite_float(sprite.scale_y * sprite.height))
@@ -1860,8 +1892,11 @@ namespace
         for (std::uint32_t index = job.begin; index < job.end; ++index)
         {
             const rf::core::SpriteSize& size = job.scene->sizes[index];
+            const rf::core::SpriteRotation& rotation = job.scene->rotations[index];
             HotSprite sprite{};
-            sprite.rotation = job.scene->rotations[index].angle;
+            sprite.rotation = rotation.angle;
+            sprite.cos_angle = rotation.cos_angle;
+            sprite.sin_angle = rotation.sin_angle;
             sprite.scale_x = size.scale_x;
             sprite.scale_y = size.scale_y;
             sprite.width = size.width;
@@ -1884,11 +1919,6 @@ namespace
             if (bits.wide)
             {
                 return false;
-            }
-
-            if (bits.any_rotation)
-            {
-                out.any_rotation = true;
             }
 
             if (bits.bad_product)
@@ -1953,9 +1983,9 @@ namespace
         }
     }
 
-    std::uint32_t group_bin(const SpriteKey& key,
-                            const std::uint16_t* rank_of,
-                            std::uint32_t stride)
+    RF_HOT std::uint32_t group_bin(const SpriteKey& key,
+                                   const std::uint16_t* rank_of,
+                                   std::uint32_t stride)
     {
         const std::uint32_t top = static_cast<std::uint32_t>(key.hi >> 32);
         const std::uint32_t pipeline = top & 0xffffu;
@@ -1996,41 +2026,6 @@ namespace
             }
 
             ++job.counts[bin];
-        }
-    }
-
-    struct ProductJob
-    {
-        const RenderScene* scene;
-        std::uint32_t begin;
-        std::uint32_t end;
-        bool finite;
-    };
-
-    struct ProductCtx
-    {
-        ProductJob* jobs;
-    };
-
-    void run_products(void* opaque, std::uint32_t worker)
-    {
-        ProductJob& job = static_cast<ProductCtx*>(opaque)->jobs[worker];
-        job.finite = true;
-
-        for (std::uint32_t index = job.begin; index < job.end; ++index)
-        {
-            const rf::core::SpriteRotation& rotation = job.scene->rotations[index];
-            const rf::core::SpriteSize& size = job.scene->sizes[index];
-            const float xx = size.scale_x * size.width * rotation.cos_angle;
-            const float xy = -size.scale_y * size.height * rotation.sin_angle;
-            const float yx = size.scale_x * size.width * rotation.sin_angle;
-            const float yy = size.scale_y * size.height * rotation.cos_angle;
-
-            if (!finite_float(xx) || !finite_float(xy) || !finite_float(yx) || !finite_float(yy))
-            {
-                job.finite = false;
-                return;
-            }
         }
     }
 
@@ -2193,31 +2188,6 @@ namespace
         {
             status = EStatus::InvalidArgument;
             return EPlace::Failed;
-        }
-
-        if (bits.any_rotation)
-        {
-            ProductJob product_jobs[k_group_cap];
-
-            for (std::uint32_t worker = 0; worker < ranges; ++worker)
-            {
-                product_jobs[worker].scene = &scene;
-                product_jobs[worker].begin = scans[worker].begin;
-                product_jobs[worker].end = scans[worker].end;
-                product_jobs[worker].finite = true;
-            }
-
-            ProductCtx product_ctx{product_jobs};
-            worker_pool().run(ranges, run_products, &product_ctx);
-
-            for (std::uint32_t worker = 0; worker < ranges; ++worker)
-            {
-                if (!product_jobs[worker].finite)
-                {
-                    status = EStatus::InvalidArgument;
-                    return EPlace::Failed;
-                }
-            }
         }
 
         LightGrid grid{};

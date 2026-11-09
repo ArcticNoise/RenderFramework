@@ -29,7 +29,13 @@ if(MSVC)
             /fp:precise
             /EHs-c-
             /GR-)
-    target_compile_definitions(rf_warnings INTERFACE _HAS_EXCEPTIONS=0)
+    target_compile_definitions(
+        rf_warnings
+        INTERFACE
+            _HAS_EXCEPTIONS=0
+            # Release already passes /O2 /Ob2. This keeps std::vector unchecked
+            # if a TU sees _DEBUG. Debug stays on the toolset default.
+            $<$<NOT:$<CONFIG:Debug>>:_ITERATOR_DEBUG_LEVEL=0>)
 else()
     target_compile_options(
         rf_warnings

@@ -85,7 +85,7 @@ namespace rf::gl
         rf::core::EStatus validate_draws(const rf::core::CommandStream& stream) const;
         rf::core::EStatus prepare_tiles(const rf::core::CommandStream& stream);
         rf::core::EStatus ensure_draw_objects();
-        rf::core::EStatus check_draw_programs(const rf::core::CommandStream& stream) const;
+        rf::core::EStatus check_draw_programs(const rf::core::CommandStream& stream);
         rf::core::EStatus execute_draws(const rf::core::CommandStream& stream);
         void release_draw_objects();
         bool draw_procs() const;
@@ -128,5 +128,8 @@ namespace rf::gl
         void* instance_fences_[4] = {};
         std::uint32_t white_name_ = 0;
         std::uint32_t tile_name_ = 0;
+        std::uint32_t tile_width_ = 0;
+        std::uint32_t tile_height_ = 0;
+        std::int32_t max_texture_size_ = -1;
     };
 } // namespace rf::gl

@@ -44,7 +44,7 @@ namespace
 {
     constexpr std::uint32_t k_sprite_count = 8;
     constexpr std::uint32_t k_instance_stride = 80;
-    constexpr rf::gl::GLbitfield k_map_access = 0x0002u | 0x0008u | 0x0020u;
+    constexpr rf::gl::GLbitfield k_map_access = 0x0002u | 0x0004u | 0x0020u;
     constexpr rf::gl::GLenum k_rgba = 0x1908;
     constexpr rf::gl::GLenum k_unsigned_byte = 0x1401;
     constexpr rf::gl::GLenum k_pack_alignment = 0x0D05;
@@ -474,7 +474,10 @@ namespace
         return rf::gl::glGetError() == 0;
     }
 
-    void expect_upload(std::uint32_t instance_count, std::uint32_t draw_count, bool again)
+    void expect_upload(std::uint32_t instance_count,
+                       std::uint32_t draw_count,
+                       int data_calls,
+                       int wait_calls)
     {
         const rf::gl::GLsizeiptr bytes = static_cast<rf::gl::GLsizeiptr>(
             static_cast<std::uint64_t>(instance_count) * k_instance_stride);
@@ -482,12 +485,11 @@ namespace
         EXPECT_EQ(g_map_offset, 0);
         EXPECT_EQ(g_map_length, bytes);
         EXPECT_EQ(g_map_access, k_map_access);
-        EXPECT_EQ(g_fence_calls, 0);
-        EXPECT_EQ(g_wait_calls, 0);
-        EXPECT_EQ(g_delete_sync_calls, 0);
+        EXPECT_EQ(g_fence_calls, 1);
+        EXPECT_EQ(g_wait_calls, wait_calls);
+        EXPECT_EQ(g_delete_sync_calls, wait_calls);
         EXPECT_EQ(g_sub_calls, 0);
-        // First submit allocates both frame slots, then orphans the one it writes.
-        EXPECT_EQ(g_data_calls, again ? 1 : 3);
+        EXPECT_EQ(g_data_calls, data_calls);
         EXPECT_EQ(g_draw_calls, static_cast<int>(draw_count));
     }
 } // namespace
@@ -749,7 +751,7 @@ TEST_F(InstancedGpu, two_materials_are_two_instanced_draws)
     {
         DrawProbe probe;
         ASSERT_EQ(device_.submit(scene.stream), rf::core::EStatus::Ok);
-        expect_upload(k_sprite_count, 2, false);
+        expect_upload(k_sprite_count, 2, 1, 0);
         EXPECT_EQ(g_draw_instances[0], 4);
         EXPECT_EQ(g_draw_instances[1], 4);
     }
@@ -777,7 +779,7 @@ TEST_F(InstancedGpu, one_batch_draws_every_sprite_once)
     {
         DrawProbe probe;
         ASSERT_EQ(device_.submit(scene.stream), rf::core::EStatus::Ok);
-        expect_upload(k_sprite_count, scene.stream.draw_count, false);
+        expect_upload(k_sprite_count, scene.stream.draw_count, 1, 0);
         EXPECT_EQ(g_draw_instances[0], static_cast<rf::gl::GLsizei>(k_sprite_count));
     }
 
@@ -806,7 +808,7 @@ TEST_F(InstancedGpu, empty_batch_issues_no_draw)
     {
         DrawProbe probe;
         ASSERT_EQ(device_.submit(scene.stream), rf::core::EStatus::Ok);
-        expect_upload(k_sprite_count, 2, false);
+        expect_upload(k_sprite_count, 2, 1, 0);
     }
 
     EXPECT_EQ(scene.stream.command_hash(), hash);
@@ -857,7 +859,7 @@ TEST_F(InstancedGpu, empty_batch_issues_no_draw)
     expect_matches_reference(scene.stream, image);
 }
 
-TEST_F(InstancedGpu, ring_wrap_orphans_the_reused_slot)
+TEST_F(InstancedGpu, ring_wrap_reuses_a_fenced_segment)
 {
     ColorTarget target;
     ASSERT_TRUE(target.bind(k_sprite_count, 1));
@@ -881,8 +883,14 @@ TEST_F(InstancedGpu, ring_wrap_orphans_the_reused_slot)
     {
         DrawProbe probe;
         ASSERT_EQ(device_.submit(blue.stream), rf::core::EStatus::Ok);
-        expect_upload(k_sprite_count, 1, true);
+        expect_upload(k_sprite_count, 1, 1, 0);
         EXPECT_EQ(g_draw_instances[0], static_cast<rf::gl::GLsizei>(k_sprite_count));
+    }
+
+    {
+        DrawProbe probe;
+        ASSERT_EQ(device_.submit(blue.stream), rf::core::EStatus::Ok);
+        expect_upload(k_sprite_count, 1, 0, 1);
     }
 
     EXPECT_EQ(blue.stream.command_hash(), hash);
@@ -891,7 +899,7 @@ TEST_F(InstancedGpu, ring_wrap_orphans_the_reused_slot)
     expect_matches_reference(blue.stream, image);
 }
 
-TEST_F(InstancedGpu, second_submit_of_an_epoch_orphans)
+TEST_F(InstancedGpu, second_submit_uses_the_next_segment)
 {
     ColorTarget target;
     ASSERT_TRUE(target.bind(k_sprite_count, 1));
@@ -906,7 +914,7 @@ TEST_F(InstancedGpu, second_submit_of_an_epoch_orphans)
     {
         DrawProbe probe;
         ASSERT_EQ(device_.submit(green.stream), rf::core::EStatus::Ok);
-        expect_upload(k_sprite_count, 1, true);
+        expect_upload(k_sprite_count, 1, 1, 0);
     }
 
     std::vector<std::uint8_t> image;

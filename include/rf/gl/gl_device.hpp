@@ -5,6 +5,11 @@
 #include <rf/core/device.hpp>
 #include <rf/core/frame_ring.hpp>
 
+namespace rf::core
+{
+    struct GpuSpriteInstance;
+}
+
 namespace rf::gl
 {
     struct GlDeviceDesc;
@@ -87,6 +92,10 @@ namespace rf::gl
         rf::core::EStatus ensure_draw_objects();
         rf::core::EStatus check_draw_programs(const rf::core::CommandStream& stream);
         rf::core::EStatus execute_draws(const rf::core::CommandStream& stream);
+        rf::core::EStatus write_instance_segment(const rf::core::GpuSpriteInstance* instances,
+                                                 std::uint32_t count,
+                                                 std::uint32_t& segment);
+        rf::core::EStatus fence_instance_segment(std::uint32_t segment);
         void release_draw_objects();
         bool draw_procs() const;
         static const char* sprite_vertex();
@@ -96,6 +105,7 @@ namespace rf::gl
         static constexpr std::uint8_t k_kind_buffer = 2;
         static constexpr std::uint8_t k_kind_pipeline = 3;
         static constexpr std::uint32_t k_max_open_epochs = 4;
+        static constexpr std::uint32_t k_instance_ring = 3;
 
         rf::core::FrameRing ring_;
         TextureSlot* textures_ = nullptr;
@@ -124,8 +134,10 @@ namespace rf::gl
         std::uint32_t frames_in_flight_ = 0;
         std::uint32_t instance_capacity_ = 0;
         std::uint32_t quad_array_ = 0;
-        std::uint32_t instance_names_[4] = {};
-        void* instance_fences_[4] = {};
+        std::uint32_t instance_names_[k_instance_ring] = {};
+        void* instance_fences_[k_instance_ring] = {};
+        std::uint32_t instance_bytes_[k_instance_ring] = {};
+        std::uint32_t instance_ring_ = 0;
         std::uint32_t white_name_ = 0;
         std::uint32_t tile_name_ = 0;
         std::uint32_t tile_width_ = 0;

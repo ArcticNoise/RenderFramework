@@ -44,6 +44,7 @@ namespace
 {
     constexpr std::uint32_t k_sprite_count = 8;
     constexpr std::uint32_t k_instance_stride = 80;
+    constexpr rf::gl::GLbitfield k_map_access = 0x0002u | 0x0008u | 0x0020u;
     constexpr rf::gl::GLenum k_rgba = 0x1908;
     constexpr rf::gl::GLenum k_unsigned_byte = 0x1401;
     constexpr rf::gl::GLenum k_pack_alignment = 0x0D05;
@@ -64,8 +65,6 @@ namespace
     int g_sub_calls = 0;
     int g_data_calls = 0;
     int g_delete_sync_calls = 0;
-    rf::gl::GLintptr g_sub_offset = -1;
-    rf::gl::GLsizeiptr g_sub_size = -1;
     rf::gl::GLintptr g_map_offset = -1;
     rf::gl::GLsizeiptr g_map_length = -1;
     rf::gl::GLbitfield g_map_access = 0;
@@ -125,8 +124,6 @@ namespace
                                   const void* data)
     {
         ++g_sub_calls;
-        g_sub_offset = offset;
-        g_sub_size = size;
         g_real_sub(target, offset, size, data);
     }
 
@@ -155,8 +152,6 @@ namespace
             g_fence_calls = 0;
             g_sub_calls = 0;
             g_data_calls = 0;
-            g_sub_offset = -1;
-            g_sub_size = -1;
             g_delete_sync_calls = 0;
             g_map_offset = -1;
             g_map_length = -1;
@@ -483,13 +478,14 @@ namespace
     {
         const rf::gl::GLsizeiptr bytes = static_cast<rf::gl::GLsizeiptr>(
             static_cast<std::uint64_t>(instance_count) * k_instance_stride);
-        EXPECT_EQ(g_map_calls, 0);
+        EXPECT_EQ(g_map_calls, 1);
+        EXPECT_EQ(g_map_offset, 0);
+        EXPECT_EQ(g_map_length, bytes);
+        EXPECT_EQ(g_map_access, k_map_access);
         EXPECT_EQ(g_fence_calls, 0);
         EXPECT_EQ(g_wait_calls, 0);
         EXPECT_EQ(g_delete_sync_calls, 0);
-        EXPECT_EQ(g_sub_calls, 1);
-        EXPECT_EQ(g_sub_offset, 0);
-        EXPECT_EQ(g_sub_size, bytes);
+        EXPECT_EQ(g_sub_calls, 0);
         // First submit allocates both frame slots, then orphans the one it writes.
         EXPECT_EQ(g_data_calls, again ? 1 : 3);
         EXPECT_EQ(g_draw_calls, static_cast<int>(draw_count));

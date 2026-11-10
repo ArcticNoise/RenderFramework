@@ -2,6 +2,7 @@
 #include "gl_device_slots.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <rf/core/EBlendMode.hpp>
 #include <rf/core/ELightType.hpp>
@@ -18,6 +19,9 @@
 namespace
 {
     constexpr std::uint32_t k_instance_stride = 80;
+    constexpr rf::gl::GLbitfield k_map_write = 0x0002;
+    constexpr rf::gl::GLbitfield k_map_invalidate_buffer = 0x0008;
+    constexpr rf::gl::GLbitfield k_map_unsynchronized = 0x0020;
     constexpr std::uint32_t k_max_directional = rf::core::k_max_directional_lights;
     constexpr std::uint32_t k_max_point = rf::core::k_max_lights_per_tile;
     constexpr std::uint32_t k_tile_texels = 1 + rf::core::k_max_lights_per_tile * 3;
@@ -398,11 +402,25 @@ namespace
             static_cast<rf::gl::GLsizeiptr>(static_cast<std::uint64_t>(count) * k_instance_stride);
         const rf::gl::GLsizeiptr store = static_cast<rf::gl::GLsizeiptr>(
             static_cast<std::uint64_t>(capacity) * k_instance_stride);
-        // Orphan the store the GPU may still be reading. GL 4.1 has no persistent map.
+        // Orphan the store the GPU may still be reading, then write the new
+        // store directly. glBufferSubData copies through the driver.
         rf::gl::glBufferData(k_array_buffer, store, nullptr, k_dynamic_draw);
-        rf::gl::glBufferSubData(k_array_buffer, 0, bytes, instances);
+        void* mapped =
+            rf::gl::glMapBufferRange(k_array_buffer,
+                                     0,
+                                     bytes,
+                                     k_map_write | k_map_invalidate_buffer | k_map_unsynchronized);
 
-        if (drain_errors())
+        if (mapped == nullptr || drain_errors())
+        {
+            drain_errors();
+            return rf::core::EStatus::BackendFailure;
+        }
+
+        std::memcpy(mapped, instances, static_cast<std::size_t>(bytes));
+        const rf::gl::GLboolean unmapped = rf::gl::glUnmapBuffer(k_array_buffer);
+
+        if (unmapped == 0 || drain_errors())
         {
             drain_errors();
             return rf::core::EStatus::BackendFailure;
@@ -851,7 +869,8 @@ void main()
                rf::gl::glDeleteVertexArrays != nullptr && rf::gl::glBindVertexArray != nullptr &&
                rf::gl::glGenBuffers != nullptr && rf::gl::glDeleteBuffers != nullptr &&
                rf::gl::glBindBuffer != nullptr && rf::gl::glBufferData != nullptr &&
-               rf::gl::glBufferSubData != nullptr && rf::gl::glVertexAttribPointer != nullptr &&
+               rf::gl::glMapBufferRange != nullptr && rf::gl::glUnmapBuffer != nullptr &&
+               rf::gl::glVertexAttribPointer != nullptr &&
                rf::gl::glEnableVertexAttribArray != nullptr &&
                rf::gl::glVertexAttribDivisor != nullptr &&
                rf::gl::glDrawArraysInstanced != nullptr && rf::gl::glUseProgram != nullptr &&

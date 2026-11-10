@@ -1141,6 +1141,7 @@ namespace rf::gl
         pipelines_[index].name = program;
         pipelines_[index].blend = static_cast<std::uint8_t>(desc.blend);
         pipelines_[index].live = 1;
+        pipelines_[index].locations_ready = 0;
         out = rf::core::PipelineHandle{index, pipelines_[index].generation};
         return rf::core::EStatus::Ok;
     }

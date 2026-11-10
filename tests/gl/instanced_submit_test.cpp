@@ -63,6 +63,7 @@ namespace
     int g_wait_calls = 0;
     int g_fence_calls = 0;
     int g_sub_calls = 0;
+    int g_data_calls = 0;
     int g_delete_sync_calls = 0;
     rf::gl::GLintptr g_map_offset = -1;
     rf::gl::GLsizeiptr g_map_length = -1;
@@ -73,6 +74,7 @@ namespace
     rf::gl::PFNGLCLIENTWAITSYNCPROC g_real_wait = nullptr;
     rf::gl::PFNGLFENCESYNCPROC g_real_fence = nullptr;
     rf::gl::PFNGLBUFFERSUBDATAPROC g_real_sub = nullptr;
+    rf::gl::PFNGLBUFFERDATAPROC g_real_data = nullptr;
     rf::gl::PFNGLDELETESYNCPROC g_real_delete_sync = nullptr;
     bool g_probe_on = false;
 
@@ -125,6 +127,15 @@ namespace
         g_real_sub(target, offset, size, data);
     }
 
+    void RF_GL_TEST_API probe_data(rf::gl::GLenum target,
+                                   rf::gl::GLsizeiptr size,
+                                   const void* data,
+                                   rf::gl::GLenum usage)
+    {
+        ++g_data_calls;
+        g_real_data(target, size, data, usage);
+    }
+
     void RF_GL_TEST_API probe_delete_sync(rf::gl::GLsync sync)
     {
         ++g_delete_sync_calls;
@@ -140,6 +151,7 @@ namespace
             g_wait_calls = 0;
             g_fence_calls = 0;
             g_sub_calls = 0;
+            g_data_calls = 0;
             g_delete_sync_calls = 0;
             g_map_offset = -1;
             g_map_length = -1;
@@ -149,12 +161,14 @@ namespace
             g_real_wait = rf::gl::glClientWaitSync;
             g_real_fence = rf::gl::glFenceSync;
             g_real_sub = rf::gl::glBufferSubData;
+            g_real_data = rf::gl::glBufferData;
             g_real_delete_sync = rf::gl::glDeleteSync;
             rf::gl::glMapBufferRange = &probe_map;
             rf::gl::glDrawArraysInstanced = &probe_draw;
             rf::gl::glClientWaitSync = &probe_wait;
             rf::gl::glFenceSync = &probe_fence;
             rf::gl::glBufferSubData = &probe_sub;
+            rf::gl::glBufferData = &probe_data;
             rf::gl::glDeleteSync = &probe_delete_sync;
             g_probe_on = true;
         }
@@ -171,6 +185,7 @@ namespace
             rf::gl::glClientWaitSync = g_real_wait;
             rf::gl::glFenceSync = g_real_fence;
             rf::gl::glBufferSubData = g_real_sub;
+            rf::gl::glBufferData = g_real_data;
             rf::gl::glDeleteSync = g_real_delete_sync;
             g_probe_on = false;
         }
@@ -459,23 +474,23 @@ namespace
         return rf::gl::glGetError() == 0;
     }
 
-    void expect_upload(std::uint32_t instance_count, std::uint32_t draw_count, bool reused)
+    void expect_upload(std::uint32_t instance_count,
+                       std::uint32_t draw_count,
+                       int data_calls,
+                       int wait_calls)
     {
-        EXPECT_EQ(g_sub_calls, 0);
+        const rf::gl::GLsizeiptr bytes = static_cast<rf::gl::GLsizeiptr>(
+            static_cast<std::uint64_t>(instance_count) * k_instance_stride);
         EXPECT_EQ(g_map_calls, 1);
         EXPECT_EQ(g_map_offset, 0);
-        EXPECT_EQ(g_map_length,
-                  static_cast<rf::gl::GLsizeiptr>(static_cast<std::uint64_t>(instance_count) *
-                                                  k_instance_stride));
+        EXPECT_EQ(g_map_length, bytes);
         EXPECT_EQ(g_map_access, k_map_access);
-        EXPECT_EQ(g_draw_calls, static_cast<int>(draw_count));
         EXPECT_EQ(g_fence_calls, 1);
-        EXPECT_EQ(g_wait_calls, reused ? 1 : 0);
-
-        if (reused)
-        {
-            EXPECT_EQ(g_delete_sync_calls, 1);
-        }
+        EXPECT_EQ(g_wait_calls, wait_calls);
+        EXPECT_EQ(g_delete_sync_calls, wait_calls);
+        EXPECT_EQ(g_sub_calls, 0);
+        EXPECT_EQ(g_data_calls, data_calls);
+        EXPECT_EQ(g_draw_calls, static_cast<int>(draw_count));
     }
 } // namespace
 
@@ -736,7 +751,7 @@ TEST_F(InstancedGpu, two_materials_are_two_instanced_draws)
     {
         DrawProbe probe;
         ASSERT_EQ(device_.submit(scene.stream), rf::core::EStatus::Ok);
-        expect_upload(k_sprite_count, 2, false);
+        expect_upload(k_sprite_count, 2, 1, 0);
         EXPECT_EQ(g_draw_instances[0], 4);
         EXPECT_EQ(g_draw_instances[1], 4);
     }
@@ -764,7 +779,7 @@ TEST_F(InstancedGpu, one_batch_draws_every_sprite_once)
     {
         DrawProbe probe;
         ASSERT_EQ(device_.submit(scene.stream), rf::core::EStatus::Ok);
-        expect_upload(k_sprite_count, scene.stream.draw_count, false);
+        expect_upload(k_sprite_count, scene.stream.draw_count, 1, 0);
         EXPECT_EQ(g_draw_instances[0], static_cast<rf::gl::GLsizei>(k_sprite_count));
     }
 
@@ -793,7 +808,7 @@ TEST_F(InstancedGpu, empty_batch_issues_no_draw)
     {
         DrawProbe probe;
         ASSERT_EQ(device_.submit(scene.stream), rf::core::EStatus::Ok);
-        expect_upload(k_sprite_count, 2, false);
+        expect_upload(k_sprite_count, 2, 1, 0);
     }
 
     EXPECT_EQ(scene.stream.command_hash(), hash);
@@ -844,7 +859,7 @@ TEST_F(InstancedGpu, empty_batch_issues_no_draw)
     expect_matches_reference(scene.stream, image);
 }
 
-TEST_F(InstancedGpu, ring_wrap_reuses_a_signaled_fence)
+TEST_F(InstancedGpu, ring_wrap_reuses_a_fenced_segment)
 {
     ColorTarget target;
     ASSERT_TRUE(target.bind(k_sprite_count, 1));
@@ -868,8 +883,14 @@ TEST_F(InstancedGpu, ring_wrap_reuses_a_signaled_fence)
     {
         DrawProbe probe;
         ASSERT_EQ(device_.submit(blue.stream), rf::core::EStatus::Ok);
-        expect_upload(k_sprite_count, 1, true);
+        expect_upload(k_sprite_count, 1, 1, 0);
         EXPECT_EQ(g_draw_instances[0], static_cast<rf::gl::GLsizei>(k_sprite_count));
+    }
+
+    {
+        DrawProbe probe;
+        ASSERT_EQ(device_.submit(blue.stream), rf::core::EStatus::Ok);
+        expect_upload(k_sprite_count, 1, 0, 1);
     }
 
     EXPECT_EQ(blue.stream.command_hash(), hash);
@@ -878,7 +899,7 @@ TEST_F(InstancedGpu, ring_wrap_reuses_a_signaled_fence)
     expect_matches_reference(blue.stream, image);
 }
 
-TEST_F(InstancedGpu, second_submit_of_an_epoch_waits)
+TEST_F(InstancedGpu, second_submit_uses_the_next_segment)
 {
     ColorTarget target;
     ASSERT_TRUE(target.bind(k_sprite_count, 1));
@@ -893,7 +914,7 @@ TEST_F(InstancedGpu, second_submit_of_an_epoch_waits)
     {
         DrawProbe probe;
         ASSERT_EQ(device_.submit(green.stream), rf::core::EStatus::Ok);
-        expect_upload(k_sprite_count, 1, true);
+        expect_upload(k_sprite_count, 1, 1, 0);
     }
 
     std::vector<std::uint8_t> image;

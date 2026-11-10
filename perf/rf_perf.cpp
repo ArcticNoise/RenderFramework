@@ -1126,14 +1126,6 @@ namespace
             }
         }
 
-        const rf::core::EStatus begun = device.begin_frame(0);
-
-        if (begun != rf::core::EStatus::Ok)
-        {
-            std::fprintf(stderr, "rf_perf: begin_frame %s\n", status_name(begun));
-            return false;
-        }
-
         const std::uint64_t before = stream.command_hash();
 
         if (before != expect_hash)
@@ -1142,21 +1134,30 @@ namespace
             return false;
         }
 
-        for (std::uint32_t index = 0; index < warmup; ++index)
-        {
-            const rf::core::EStatus status = device.submit(stream);
+        std::uint64_t epoch = 0;
 
-            if (status != rf::core::EStatus::Ok || stream.command_hash() != expect_hash)
+        auto submit_frame = [&](bool measure, double& out_ms) -> bool
+        {
+            if (epoch >= device_desc.frames_in_flight)
             {
-                std::fprintf(stderr, "rf_perf: submit %s\n", status_name(status));
+                const rf::core::EStatus closed =
+                    device.end_frame(epoch - device_desc.frames_in_flight);
+
+                if (closed != rf::core::EStatus::Ok)
+                {
+                    std::fprintf(stderr, "rf_perf: end_frame %s\n", status_name(closed));
+                    return false;
+                }
+            }
+
+            const rf::core::EStatus begun = device.begin_frame(epoch);
+
+            if (begun != rf::core::EStatus::Ok)
+            {
+                std::fprintf(stderr, "rf_perf: begin_frame %s\n", status_name(begun));
                 return false;
             }
-        }
 
-        std::vector<double> milliseconds(samples);
-
-        for (std::uint32_t index = 0; index < samples; ++index)
-        {
             const Clock::time_point start = Clock::now();
             const rf::core::EStatus status = device.submit(stream);
             const double ms = elapsed_ms(start);
@@ -1167,7 +1168,33 @@ namespace
                 return false;
             }
 
-            milliseconds[index] = ms;
+            if (measure)
+            {
+                out_ms = ms;
+            }
+
+            ++epoch;
+            return true;
+        };
+
+        for (std::uint32_t index = 0; index < warmup; ++index)
+        {
+            double ignored = 0.0;
+
+            if (!submit_frame(false, ignored))
+            {
+                return false;
+            }
+        }
+
+        std::vector<double> milliseconds(samples);
+
+        for (std::uint32_t index = 0; index < samples; ++index)
+        {
+            if (!submit_frame(true, milliseconds[index]))
+            {
+                return false;
+            }
         }
 
         return summarize(milliseconds, timing);

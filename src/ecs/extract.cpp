@@ -32,7 +32,7 @@ namespace
         scene.positions[index] = rf::core::SpritePosition{sprite.x, sprite.y};
         scene.sizes[index] =
             rf::core::SpriteSize{sprite.scale_x, sprite.scale_y, sprite.width, sprite.height};
-        scene.rotations[index].angle = sprite.rotation;
+        rf::core::store_sprite_rotation(sprite.rotation, scene.rotations[index]);
         scene.uvs[index] = rf::core::SpriteUv{sprite.uv_rect[0],
                                               sprite.uv_rect[1],
                                               sprite.uv_rect[2],
@@ -148,28 +148,6 @@ namespace
         }
 
         return rf::core::EStatus::Ok;
-    }
-
-    struct RotSpan
-    {
-        rf::core::SpriteRotation* rotations = nullptr;
-        std::uint32_t begin = 0;
-        std::uint32_t end = 0;
-    };
-
-    struct RotCtx
-    {
-        RotSpan* spans = nullptr;
-    };
-
-    void run_rotations(void* opaque, std::uint32_t worker)
-    {
-        const RotSpan span = static_cast<RotCtx*>(opaque)->spans[worker];
-
-        for (std::uint32_t index = span.begin; index < span.end; ++index)
-        {
-            rf::core::store_sprite_rotation(span.rotations[index].angle, span.rotations[index]);
-        }
     }
 
     struct PoolSync
@@ -339,54 +317,174 @@ namespace
         return extra * (base + 1u) + (index - extra) * base;
     }
 
-    void finish_rotations(RenderScene& scene, std::uint32_t count)
+    struct SpriteRun
     {
-        if (count == 0u)
+        const SpriteRenderer* sprites = nullptr;
+        std::uint32_t out_begin = 0;
+        std::uint32_t count = 0;
+    };
+
+    struct FillSpan
+    {
+        std::uint32_t run_begin = 0;
+        std::uint32_t run_end = 0;
+    };
+
+    struct FillScratch
+    {
+        std::vector<SpriteRun> runs;
+        std::vector<::ecs::Entity> ties;
+        std::vector<FillSpan> spans;
+    };
+
+    struct FillCtx
+    {
+        const SpriteRun* runs = nullptr;
+        const ::ecs::Entity* ties = nullptr;
+        RenderScene* scene = nullptr;
+        const FillSpan* spans = nullptr;
+    };
+
+    std::uint32_t g_extract_worker_limit = 0;
+
+    FillScratch& fill_scratch()
+    {
+        static thread_local FillScratch scratch;
+        return scratch;
+    }
+
+    void fill_runs(const SpriteRun* runs,
+                   std::uint32_t begin,
+                   std::uint32_t end,
+                   const ::ecs::Entity* ties,
+                   RenderScene& scene)
+    {
+        for (std::uint32_t run_index = begin; run_index < end; ++run_index)
         {
-            return;
+            const SpriteRun& run = runs[run_index];
+
+            for (std::uint32_t local = 0; local < run.count; ++local)
+            {
+                const std::uint32_t index = run.out_begin + local;
+                const ::ecs::Entity entity = ties[index];
+                write_columns(scene, index, run.sprites[local], entity.index, entity.generation);
+            }
+        }
+    }
+
+    void run_fill(void* opaque, std::uint32_t worker)
+    {
+        const FillCtx* ctx = static_cast<const FillCtx*>(opaque);
+        const FillSpan span = ctx->spans[worker];
+        fill_runs(ctx->runs, span.run_begin, span.run_end, ctx->ties, *ctx->scene);
+    }
+
+    std::uint32_t worker_ranges(std::uint32_t run_count)
+    {
+        if (run_count <= 1u)
+        {
+            return run_count;
         }
 
-        unsigned reported = std::thread::hardware_concurrency();
+        std::uint32_t reported = g_extract_worker_limit;
+
+        if (reported == 0u)
+        {
+            const unsigned hardware = std::thread::hardware_concurrency();
+            reported = hardware == 0u ? 1u : static_cast<std::uint32_t>(hardware);
+        }
+
+        if (reported > run_count)
+        {
+            reported = run_count;
+        }
 
         if (reported == 0u)
         {
             reported = 1u;
         }
 
-        std::uint32_t ranges = static_cast<std::uint32_t>(reported);
+        return reported;
+    }
 
-        if (ranges > count)
+    std::uint32_t record_runs(::ecs::World& world, FillScratch& scratch, std::uint32_t count)
+    {
+        scratch.ties.resize(count);
+        scratch.runs.clear();
+
+        if (count == 0u)
         {
-            ranges = count;
+            return 0u;
         }
+
+        const SpriteRenderer* base = nullptr;
+        std::uint32_t length = 0;
+        std::uint32_t out = 0;
+        std::uint32_t run_out = 0;
+        world.query<const SpriteRenderer>().each(
+            [&](::ecs::Entity entity, const SpriteRenderer& sprite)
+            {
+                const SpriteRenderer* pointer = &sprite;
+
+                if (length == 0u || pointer != base + length)
+                {
+                    if (length != 0u)
+                    {
+                        scratch.runs.push_back(SpriteRun{base, run_out, length});
+                    }
+
+                    base = pointer;
+                    length = 1u;
+                    run_out = out;
+                }
+                else
+                {
+                    ++length;
+                }
+
+                scratch.ties[out] = entity;
+                ++out;
+            });
+
+        if (length != 0u)
+        {
+            scratch.runs.push_back(SpriteRun{base, run_out, length});
+        }
+
+        return out;
+    }
+
+    void fill_recorded(RenderScene& scene, FillScratch& scratch)
+    {
+        const std::uint32_t run_count = static_cast<std::uint32_t>(scratch.runs.size());
+        const std::uint32_t ranges = worker_ranges(run_count);
 
         if (ranges <= 1u)
         {
-            for (std::uint32_t index = 0; index < count; ++index)
-            {
-                rf::core::store_sprite_rotation(scene.rotations[index].angle,
-                                                scene.rotations[index]);
-            }
-
+            fill_runs(scratch.runs.data(), 0u, run_count, scratch.ties.data(), scene);
             return;
         }
 
-        std::vector<RotSpan> spans(ranges);
+        scratch.spans.resize(ranges);
 
         for (std::uint32_t worker = 0; worker < ranges; ++worker)
         {
-            spans[worker].rotations = scene.rotations;
-            spans[worker].begin = span_begin(worker, count, ranges);
-            spans[worker].end = span_begin(worker + 1u, count, ranges);
+            scratch.spans[worker].run_begin = span_begin(worker, run_count, ranges);
+            scratch.spans[worker].run_end = span_begin(worker + 1u, run_count, ranges);
         }
 
-        RotCtx ctx{spans.data()};
-        worker_pool().run(ranges, run_rotations, &ctx);
+        FillCtx ctx{scratch.runs.data(), scratch.ties.data(), &scene, scratch.spans.data()};
+        worker_pool().run(ranges, run_fill, &ctx);
     }
 } // namespace
 
 namespace rf::ecs
 {
+    void set_extract_workers_for_test(std::uint32_t workers)
+    {
+        g_extract_worker_limit = workers;
+    }
+
     rf::core::EStatus extract(::ecs::World& world, rf::core::RenderScene& scene)
     {
         const std::size_t found = world.query<const SpriteRenderer>().count();
@@ -406,15 +504,11 @@ namespace rf::ecs
             }
         }
 
-        std::uint32_t written = 0;
-        world.query<const SpriteRenderer>().each(
-            [&](::ecs::Entity entity, const SpriteRenderer& sprite)
-            {
-                write_columns(scene, written, sprite, entity.index, entity.generation);
-                ++written;
-            });
+        FillScratch& scratch = fill_scratch();
+        const std::uint32_t written =
+            record_runs(world, scratch, static_cast<std::uint32_t>(found));
+        fill_recorded(scene, scratch);
         order_columns(scene, written);
-        finish_rotations(scene, written);
         scene.sprite_count = written;
         return rf::core::EStatus::Ok;
     }

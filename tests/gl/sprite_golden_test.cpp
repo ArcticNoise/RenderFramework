@@ -43,6 +43,7 @@
 
 namespace
 {
+    constexpr rf::gl::GLenum k_color_buffer_bit = 0x00004000;
     constexpr rf::gl::GLenum k_rgba = 0x1908;
     constexpr rf::gl::GLenum k_unsigned_byte = 0x1401;
     constexpr rf::gl::GLenum k_pack_alignment = 0x0D05;
@@ -806,6 +807,8 @@ TEST(SpriteSubmit, non_finite_prefix_rejects_then_draws)
     rf::core::PipelineHandle pipeline{};
     ASSERT_EQ(device.create_pipeline(pipeline_desc, pipeline), rf::core::EStatus::Ok);
     ASSERT_EQ(device.begin_frame(0), rf::core::EStatus::Ok);
+    ColorTarget target;
+    ASSERT_TRUE(target.bind(1, 1));
 
     std::vector<rf::core::GpuSpriteInstance> instances(count);
 
@@ -830,6 +833,10 @@ TEST(SpriteSubmit, non_finite_prefix_rejects_then_draws)
     stream.viewport_width = 1;
     stream.viewport_height = 1;
     stream.camera.clip[15] = 1.0f;
+    stream.clear_r = 0.0f;
+    stream.clear_g = 0.25f;
+    stream.clear_b = 0.5f;
+    stream.clear_a = 1.0f;
     stream.materials = &material;
     stream.material_count = 1;
     RingProbe probe;
@@ -840,6 +847,9 @@ TEST(SpriteSubmit, non_finite_prefix_rejects_then_draws)
     EXPECT_EQ(g_ring_draws, 1);
     EXPECT_EQ(g_ring_fences, 1);
     EXPECT_EQ(g_ring_buffers, 1);
+    rf::gl::glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    rf::gl::glClear(k_color_buffer_bit);
+    EXPECT_EQ(rf::gl::glGetError(), 0);
 
     instances[0].world_xx = std::numeric_limits<float>::quiet_NaN();
     const std::uint64_t first_hash = stream.command_hash();
@@ -849,6 +859,17 @@ TEST(SpriteSubmit, non_finite_prefix_rejects_then_draws)
     EXPECT_EQ(g_ring_draws, 1);
     EXPECT_EQ(g_ring_fences, 1);
     EXPECT_EQ(g_ring_buffers, 2);
+    std::uint8_t cleared[4] = {};
+    rf::gl::GLint alignment = 4;
+    rf::gl::glGetIntegerv(k_pack_alignment, &alignment);
+    rf::gl::glPixelStorei(k_pack_alignment, 1);
+    rf::gl::glReadPixels(0, 0, 1, 1, k_rgba, k_unsigned_byte, cleared);
+    rf::gl::glPixelStorei(k_pack_alignment, alignment);
+    EXPECT_EQ(cleared[0], 0);
+    EXPECT_EQ(cleared[1], 64);
+    EXPECT_EQ(cleared[2], 128);
+    EXPECT_EQ(cleared[3], 255);
+    EXPECT_EQ(rf::gl::glGetError(), 0);
 
     instances[0].world_xx = 0.0f;
     instances[count - 1u].color_a = std::numeric_limits<float>::infinity();

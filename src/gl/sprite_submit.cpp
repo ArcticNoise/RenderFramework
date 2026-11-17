@@ -1,6 +1,7 @@
 #include "generated/gl_functions.hpp"
 #include "gl_device_slots.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -220,34 +221,46 @@ namespace
         return rf::core::EStatus::Ok;
     }
 
-    bool instance_finite(const rf::core::GpuSpriteInstance& instance)
+    // Exponent 0xff is NaN or an infinity. The inner loop has no exit so it vectorizes.
+    bool instances_finite(const rf::core::GpuSpriteInstance* instances, std::uint32_t count)
     {
-        const float fields[] = {
-            instance.world_xx,
-            instance.world_xy,
-            instance.world_tx,
-            instance.world_yx,
-            instance.world_yy,
-            instance.world_ty,
-            instance.u0,
-            instance.v0,
-            instance.u1,
-            instance.v1,
-            instance.color_r,
-            instance.color_g,
-            instance.color_b,
-            instance.color_a,
-        };
+        constexpr std::size_t k_words = sizeof(rf::core::GpuSpriteInstance) / sizeof(std::uint32_t);
+        static_assert(sizeof(rf::core::GpuSpriteInstance) == k_words * sizeof(std::uint32_t));
+        constexpr std::size_t k_block = 1024;
+        constexpr std::uint32_t k_exponent = 0x7f800000u;
+        const auto* bytes = reinterpret_cast<const unsigned char*>(instances);
+        const std::size_t word_count = static_cast<std::size_t>(count) * k_words;
+        std::size_t offset = 0;
 
-        for (const float value : fields)
+        while (offset + k_block <= word_count)
         {
-            if (!finite_channel(value))
+            std::uint32_t bad = 0;
+
+            for (std::size_t index = 0; index < k_block; ++index)
+            {
+                std::uint32_t bits = 0;
+                std::memcpy(&bits, bytes + (offset + index) * sizeof(bits), sizeof(bits));
+                bad |= static_cast<std::uint32_t>((bits & k_exponent) == k_exponent);
+            }
+
+            if (bad != 0)
             {
                 return false;
             }
+
+            offset += k_block;
         }
 
-        return true;
+        std::uint32_t bad = 0;
+
+        for (std::size_t index = offset; index < word_count; ++index)
+        {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, bytes + index * sizeof(bits), sizeof(bits));
+            bad |= static_cast<std::uint32_t>((bits & k_exponent) == k_exponent);
+        }
+
+        return bad == 0;
     }
 
     struct SpriteLocations
@@ -1063,12 +1076,10 @@ void main()
                 return rf::core::EStatus::InvalidArgument;
             }
 
-            for (std::uint32_t i = 0; i < draw.instance_count; ++i)
+            if (draw.instance_count > 0 &&
+                !instances_finite(stream.instances + draw.first_instance, draw.instance_count))
             {
-                if (!instance_finite(stream.instances[draw.first_instance + i]))
-                {
-                    return rf::core::EStatus::InvalidArgument;
-                }
+                return rf::core::EStatus::InvalidArgument;
             }
         }
 

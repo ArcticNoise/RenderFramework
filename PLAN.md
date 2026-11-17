@@ -132,7 +132,7 @@ Check: `perf/rf_perf` prints one hash for 1 thread and for N, the task 18 hash. 
 
 The task 18 scene is one pass, one layer, one pipeline, rotation 0, and already in entity order. `rf_perf` also builds a fixed realistic scene: 32 materials, opaque and alpha, 8 layers, about half the sprites rotated, creation order shuffled, and the same lights. The default run reports both. Smoke runs both at a small count.
 
-Profile `build_commands` on that scene. A faster general order stays only when its bytes match a stable sort at 1 thread and at N. The task 18 hash stays `b17f1dabdbfdc97d`.
+Profile `build_commands` on that scene. A faster general order stays only when its bytes match a stable sort at 1 thread and at N. The task 18 hash stays `8eee16baebc1bc4d`.
 
 Check: both scenes print one hash at thread counts 1, 4, and 8. The 1-vs-N command tests stay green. The run does not assert the 2 ms budget. The pull request records both medians.
 
@@ -140,4 +140,4 @@ Check: both scenes print one hash at thread counts 1, 4, and 8. The 1-vs-N comma
 
 The scene stores six caller-owned columns instead of an array of `SpriteInstance`. `fill_sprites` and `extract` write them. `angle` keeps the rotation bits. `cos_angle` and `sin_angle` are the pair the matrix multiplies, so `build_commands` does not call sine or cosine. Extract may fill those columns on more than one worker. The bytes match a serial fill, then the same entity order as before. Command bytes stay the task 18 hash and the task 21 realistic hash at 1 thread and at N.
 
-Check: `perf/rf_perf` prints `b17f1dabdbfdc97d` for the task 18 scene and `d9156494772777de` for the realistic scene, at thread counts 1, 4, and 8. The realistic value is the `deterministic_sincos` pair. The 1-vs-N command tests stay green. The run does not assert the 2 ms budget. The pull request records both medians.
+Check: `perf/rf_perf` prints `8eee16baebc1bc4d` for the task 18 scene and `016df468a5e17436` for the realistic scene, at thread counts 1, 4, and 8. The realistic value is the `deterministic_sincos` pair. The 1-vs-N command tests stay green. The run does not assert the 2 ms budget. The pull request records both medians.

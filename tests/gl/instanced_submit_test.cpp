@@ -43,7 +43,7 @@
 namespace
 {
     constexpr std::uint32_t k_sprite_count = 8;
-    constexpr std::uint32_t k_instance_stride = 80;
+    constexpr std::uint32_t k_instance_stride = 56;
     constexpr rf::gl::GLbitfield k_map_access = 0x0002u | 0x0004u | 0x0020u;
     constexpr rf::gl::GLenum k_rgba = 0x1908;
     constexpr rf::gl::GLenum k_unsigned_byte = 0x1401;
@@ -506,12 +506,6 @@ TEST(InstancedSubmit, over_ring_capacity_does_not_map)
     ASSERT_EQ(device.begin_frame(0), rf::core::EStatus::Ok);
 
     rf::core::GpuSpriteInstance instances[k_sprite_count + 1] = {};
-
-    for (rf::core::GpuSpriteInstance& instance : instances)
-    {
-        instance.normal_scale = 1.0f;
-    }
-
     rf::core::DrawSpritesCommand draw{};
     draw.material = rf::core::MaterialHandle{0, 1};
     draw.pipeline = rf::core::PipelineHandle{0, 1};
@@ -545,12 +539,6 @@ TEST(InstancedSubmit, exact_capacity_passes_the_capacity_check)
     ASSERT_EQ(device.begin_frame(0), rf::core::EStatus::Ok);
 
     rf::core::GpuSpriteInstance instances[k_sprite_count] = {};
-
-    for (rf::core::GpuSpriteInstance& instance : instances)
-    {
-        instance.normal_scale = 1.0f;
-    }
-
     rf::core::DrawSpritesCommand draw{};
     draw.material = rf::core::MaterialHandle{0, 1};
     draw.pipeline = rf::core::PipelineHandle{0, 1};

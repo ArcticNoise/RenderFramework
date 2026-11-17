@@ -254,5 +254,5 @@ TEST(RealisticScene, command_hash_is_stable_across_threads)
     const std::uint64_t one = hash_scene(1u);
     const std::uint64_t four = hash_scene(4u);
     EXPECT_EQ(one, four);
-    EXPECT_EQ(one, 0xd9156494772777deull);
+    EXPECT_EQ(one, 0x016df468a5e17436ull);
 }

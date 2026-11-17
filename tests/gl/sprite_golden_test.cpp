@@ -277,7 +277,6 @@ namespace
             instance.color_g = 1.0f;
             instance.color_b = 1.0f;
             instance.color_a = 1.0f;
-            instance.normal_scale = 1.0f;
             material.normal = rf::core::TextureHandle{0, 1};
             material.blend = rf::core::EBlendMode::Opaque;
             draw.material = rf::core::MaterialHandle{0, 1};
@@ -326,7 +325,6 @@ namespace
         instance.color_g = 1.0f;
         instance.color_b = 1.0f;
         instance.color_a = 1.0f;
-        instance.normal_scale = 1.0f;
     }
 
     struct ColorTarget
@@ -592,8 +590,6 @@ TEST(SpriteSubmit, draw_validation_covers_edges_without_gl)
     rf::gl::GlDevice small;
     ASSERT_EQ(small.init(cpu_desc(1)), rf::core::EStatus::Ok);
     rf::core::GpuSpriteInstance many[2] = {};
-    many[0].normal_scale = 1.0f;
-    many[1].normal_scale = 1.0f;
     rf::core::DrawSpritesCommand draw{};
     draw.material = rf::core::MaterialHandle{0, 1};
     draw.pipeline = rf::core::PipelineHandle{0, 1};
@@ -972,7 +968,6 @@ TEST_F(SpriteGpu, rotated_tangent_faces_the_same_light)
     prepared.instance.color_g = 1.0f;
     prepared.instance.color_b = 1.0f;
     prepared.instance.color_a = 1.0f;
-    prepared.instance.normal_scale = 1.0f;
     prepared.bind(albedo_, normal_right_, opaque_);
     prepared.lights[0] = directional_light(1.0f, 0.0f, 0.0f, 1.0f);
     prepared.stream.light_count = 1;

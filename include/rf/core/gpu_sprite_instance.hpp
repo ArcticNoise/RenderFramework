@@ -1,5 +1,7 @@
 #pragma once
 
+#include <type_traits>
+
 namespace rf::core
 {
     struct GpuSpriteInstance
@@ -18,11 +20,9 @@ namespace rf::core
         float color_g;
         float color_b;
         float color_a;
-        float normal_scale;
-        float pad0;
-        float pad1;
-        float pad2;
-        float pad3;
-        float pad4;
     };
 } // namespace rf::core
+
+static_assert(sizeof(rf::core::GpuSpriteInstance) == 56);
+static_assert(std::is_trivially_copyable_v<rf::core::GpuSpriteInstance>);
+static_assert(std::is_trivially_destructible_v<rf::core::GpuSpriteInstance>);

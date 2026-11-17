@@ -445,16 +445,10 @@ struct GpuSpriteInstance
     float color_g;
     float color_b;
     float color_a;
-    float normal_scale;
-    float pad0;
-    float pad1;
-    float pad2;
-    float pad3;
-    float pad4;
 };
 ```
 
-There are no default member initializers. Value-initialization zeroes the record. The record is trivially copyable and trivially destructible. It is 20 floats, 80 bytes. `normal_scale` written by `build_commands` is `+1`. Each pad it writes is `+0`.
+There are no default member initializers. Value-initialization zeroes the record. The record is trivially copyable and trivially destructible. It is 14 floats, 56 bytes. The header `static_assert`s that size, trivial copy, and trivial destruction.
 
 ## Command stream
 

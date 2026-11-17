@@ -18,7 +18,7 @@
 
 namespace
 {
-    constexpr std::uint32_t k_instance_stride = 80;
+    constexpr std::uint32_t k_instance_stride = 56;
     constexpr rf::gl::GLbitfield k_map_write = 0x0002;
     constexpr rf::gl::GLbitfield k_map_invalidate_range = 0x0004;
     constexpr rf::gl::GLbitfield k_map_unsynchronized = 0x0020;
@@ -223,11 +223,20 @@ namespace
     bool instance_finite(const rf::core::GpuSpriteInstance& instance)
     {
         const float fields[] = {
-            instance.world_xx, instance.world_xy, instance.world_tx,     instance.world_yx,
-            instance.world_yy, instance.world_ty, instance.u0,           instance.v0,
-            instance.u1,       instance.v1,       instance.color_r,      instance.color_g,
-            instance.color_b,  instance.color_a,  instance.normal_scale, instance.pad0,
-            instance.pad1,     instance.pad2,     instance.pad3,         instance.pad4,
+            instance.world_xx,
+            instance.world_xy,
+            instance.world_tx,
+            instance.world_yx,
+            instance.world_yy,
+            instance.world_ty,
+            instance.u0,
+            instance.v0,
+            instance.u1,
+            instance.v1,
+            instance.color_r,
+            instance.color_g,
+            instance.color_b,
+            instance.color_a,
         };
 
         for (const float value : fields)
@@ -409,16 +418,18 @@ namespace
     void bind_attribs(std::uint32_t first_instance)
     {
         const auto base = static_cast<std::uintptr_t>(first_instance) * k_instance_stride;
+        constexpr rf::gl::GLint k_components[] = {4, 4, 4, 2};
+        constexpr std::uintptr_t k_offsets[] = {0, 16, 32, 48};
 
         for (rf::gl::GLuint location = 0; location < 4; ++location)
         {
-            const auto offset = base + static_cast<std::uintptr_t>(location) * 16u;
-            rf::gl::glVertexAttribPointer(location,
-                                          4,
-                                          k_float,
-                                          0,
-                                          static_cast<rf::gl::GLsizei>(k_instance_stride),
-                                          reinterpret_cast<const void*>(offset));
+            rf::gl::glVertexAttribPointer(
+                location,
+                k_components[location],
+                k_float,
+                0,
+                static_cast<rf::gl::GLsizei>(k_instance_stride),
+                reinterpret_cast<const void*>(base + k_offsets[location]));
         }
     }
 
@@ -503,11 +514,10 @@ namespace rf::gl
 layout(location = 0) in vec4 rf_world0;
 layout(location = 1) in vec4 rf_world1;
 layout(location = 2) in vec4 rf_uvcolor;
-layout(location = 3) in vec4 rf_color;
+layout(location = 3) in vec2 rf_color;
 uniform mat4 rf_clip;
 out vec2 rf_uv;
 out vec4 rf_tint;
-out float rf_normal_scale;
 out vec2 rf_tangent;
 out vec2 rf_bitangent;
 out vec2 rf_world;
@@ -526,7 +536,6 @@ void main()
     vec2 corner = local + vec2(0.5);
     rf_uv = vec2(mix(rf_world1.z, rf_uvcolor.x, corner.x), mix(rf_world1.w, rf_uvcolor.y, corner.y));
     rf_tint = vec4(rf_uvcolor.z, rf_uvcolor.w, rf_color.x, rf_color.y);
-    rf_normal_scale = rf_color.z;
     rf_tangent = vec2(xx, yx);
     rf_bitangent = vec2(xy, yy);
     rf_world = world;
@@ -540,7 +549,6 @@ void main()
         return R"glsl(#version 410 core
 in vec2 rf_uv;
 in vec4 rf_tint;
-in float rf_normal_scale;
 in vec2 rf_tangent;
 in vec2 rf_bitangent;
 in vec2 rf_world;
@@ -783,7 +791,6 @@ void main()
     vec2 tangent = unit_or(rf_tangent, vec2(1.0, 0.0));
     vec2 bitangent = unit_or(rf_bitangent, vec2(0.0, 1.0));
     vec3 sampled = texture(rf_normal, rf_uv).rgb * 2.0 - 1.0;
-    sampled.xy *= rf_normal_scale;
 
     if (dot(sampled, sampled) == 0.0)
     {

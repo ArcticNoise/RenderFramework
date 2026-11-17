@@ -63,12 +63,6 @@ namespace
         fnv_f32(hash, instance.color_g);
         fnv_f32(hash, instance.color_b);
         fnv_f32(hash, instance.color_a);
-        fnv_f32(hash, instance.normal_scale);
-        fnv_f32(hash, instance.pad0);
-        fnv_f32(hash, instance.pad1);
-        fnv_f32(hash, instance.pad2);
-        fnv_f32(hash, instance.pad3);
-        fnv_f32(hash, instance.pad4);
     }
 } // namespace
 

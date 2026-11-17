@@ -26,6 +26,11 @@ static_assert(std::is_same_v<rf::ecs::ExtractSprites::Writes, ecs::Writes<>>);
 static_assert(std::is_same_v<rf::ecs::ExtractSprites::Excludes, ecs::Excludes<>>);
 static_assert(std::is_same_v<rf::ecs::ExtractSprites::DependsOn, ecs::DependsOn<>>);
 
+namespace rf::ecs
+{
+    void set_extract_workers_for_test(std::uint32_t workers);
+}
+
 struct ExtractTag
 {
     std::uint32_t value;
@@ -341,6 +346,118 @@ namespace
 
         std::stable_sort(expected.begin(), expected.end(), identity_less);
         return expected;
+    }
+
+    struct ExtractWorkerGuard
+    {
+        ~ExtractWorkerGuard()
+        {
+            rf::ecs::set_extract_workers_for_test(0);
+        }
+    };
+
+    rf::ecs::SpriteRenderer varied_sprite(std::uint32_t index)
+    {
+        rf::ecs::SpriteRenderer sprite =
+            make_sprite(static_cast<float>(index), index % 8u, index % 3u);
+        const std::uint32_t kind = index % 5u;
+
+        if (kind == 0u)
+        {
+            sprite.rotation = 0.0f;
+        }
+        else if (kind == 1u)
+        {
+            sprite.rotation = -0.0f;
+        }
+        else if (kind == 2u)
+        {
+            sprite.rotation = 0.15f * static_cast<float>(index + 1u);
+        }
+        else if (kind == 3u)
+        {
+            sprite.rotation = std::numeric_limits<float>::infinity();
+        }
+        else
+        {
+            sprite.rotation = std::numeric_limits<float>::quiet_NaN();
+        }
+
+        return sprite;
+    }
+
+    std::vector<std::uint32_t> sprite_run_lengths(ecs::World& world)
+    {
+        std::vector<std::uint32_t> lengths;
+        const rf::ecs::SpriteRenderer* base = nullptr;
+        std::uint32_t length = 0;
+        world.query<const rf::ecs::SpriteRenderer>().each(
+            [&](ecs::Entity, const rf::ecs::SpriteRenderer& sprite)
+            {
+                const rf::ecs::SpriteRenderer* pointer = &sprite;
+
+                if (length == 0u || pointer != base + length)
+                {
+                    if (length != 0u)
+                    {
+                        lengths.push_back(length);
+                    }
+
+                    base = pointer;
+                    length = 1u;
+                }
+                else
+                {
+                    ++length;
+                }
+            });
+
+        if (length != 0u)
+        {
+            lengths.push_back(length);
+        }
+
+        return lengths;
+    }
+
+    void expect_same_columns(const Columns& left, const Columns& right, std::uint32_t count)
+    {
+        if (count == 0u)
+        {
+            return;
+        }
+
+        EXPECT_EQ(std::memcmp(left.positions.data(),
+                              right.positions.data(),
+                              count * sizeof(rf::core::SpritePosition)),
+                  0);
+        EXPECT_EQ(std::memcmp(left.sizes.data(),
+                              right.sizes.data(),
+                              count * sizeof(rf::core::SpriteSize)),
+                  0);
+        EXPECT_EQ(std::memcmp(left.rotations.data(),
+                              right.rotations.data(),
+                              count * sizeof(rf::core::SpriteRotation)),
+                  0);
+        EXPECT_EQ(
+            std::memcmp(left.uvs.data(), right.uvs.data(), count * sizeof(rf::core::SpriteUv)),
+            0);
+        EXPECT_EQ(std::memcmp(left.colors.data(),
+                              right.colors.data(),
+                              count * sizeof(rf::core::SpriteColor)),
+                  0);
+        EXPECT_EQ(std::memcmp(left.keys.data(),
+                              right.keys.data(),
+                              count * sizeof(rf::core::SpriteBatchKey)),
+                  0);
+    }
+
+    ecs::World make_small_chunk_world()
+    {
+        ecs::WorldConfig config{};
+        config.thread_count = 1;
+        config.chunk_bytes = 1024;
+        return ecs::World(config);
     }
 } // namespace
 
@@ -782,4 +899,213 @@ TEST(ExtractSprites, copies_non_finite_bits)
     stream.instance_capacity = 1;
     EXPECT_EQ(rf::core::build_commands(scene, rf::core::BuildDesc{1}, stream),
               rf::core::EStatus::InvalidArgument);
+}
+
+TEST(ExtractSprites, parallel_fill_matches_across_worker_counts)
+{
+    ExtractWorkerGuard guard;
+    ecs::World world = make_small_chunk_world();
+    ASSERT_EQ(world.register_component<rf::ecs::SpriteRenderer>(), ecs::EStatus::Ok);
+    ASSERT_EQ(world.build(), ecs::EStatus::Ok);
+
+    constexpr std::uint32_t sprite_count = 40;
+    std::vector<rf::ecs::SpriteRenderer> sprites;
+    std::vector<ecs::Entity> entities;
+    sprites.reserve(sprite_count);
+    entities.reserve(sprite_count);
+
+    for (std::uint32_t index = 0; index < sprite_count; ++index)
+    {
+        sprites.push_back(varied_sprite(index));
+        entities.push_back(add_sprite(world, sprites.back()));
+    }
+
+    const std::vector<std::uint32_t> runs = sprite_run_lengths(world);
+    ASSERT_GE(runs.size(), 2u);
+    EXPECT_LT(runs.back(), runs.front());
+
+    const std::vector<rf::core::SpriteInstance> expected = hand_scene(sprites, entities);
+    std::vector<rf::core::MaterialDesc> materials;
+    Columns storage;
+    rf::core::RenderScene scene{};
+    storage.bind(scene, sprite_count + 1u, materials);
+    storage.positions[sprite_count].x = 42.0f;
+    storage.rotations[sprite_count].angle = 7.0f;
+
+    Columns first;
+    const std::uint32_t workers[] = {1u, 2u, 3u, 8u};
+
+    for (std::uint32_t count : workers)
+    {
+        rf::ecs::set_extract_workers_for_test(count);
+        ASSERT_EQ(rf::ecs::extract(world, scene), rf::core::EStatus::Ok);
+        ASSERT_TRUE(expect_sprites(scene, expected));
+
+        if (count == 1u)
+        {
+            first = storage;
+        }
+        else
+        {
+            expect_same_columns(storage, first, sprite_count);
+        }
+    }
+
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(storage.positions[sprite_count].x),
+              std::bit_cast<std::uint32_t>(42.0f));
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(storage.rotations[sprite_count].angle),
+              std::bit_cast<std::uint32_t>(7.0f));
+
+    bool saw_zero = false;
+    bool saw_negative_zero = false;
+
+    for (std::uint32_t index = 0; index < sprite_count; ++index)
+    {
+        const std::uint32_t angle = std::bit_cast<std::uint32_t>(scene.rotations[index].angle);
+
+        if (angle == std::bit_cast<std::uint32_t>(0.0f) ||
+            angle == std::bit_cast<std::uint32_t>(-0.0f))
+        {
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(scene.rotations[index].cos_angle),
+                      std::bit_cast<std::uint32_t>(1.0f));
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(scene.rotations[index].sin_angle),
+                      std::bit_cast<std::uint32_t>(0.0f));
+        }
+
+        if (angle == std::bit_cast<std::uint32_t>(0.0f))
+        {
+            saw_zero = true;
+        }
+
+        if (angle == std::bit_cast<std::uint32_t>(-0.0f))
+        {
+            saw_negative_zero = true;
+        }
+    }
+
+    EXPECT_TRUE(saw_zero);
+    EXPECT_TRUE(saw_negative_zero);
+}
+
+TEST(ExtractSprites, unordered_parallel_fill_sorts_rotation_pair)
+{
+    ExtractWorkerGuard guard;
+    ecs::World world = make_small_chunk_world();
+    ASSERT_EQ(world.register_component<rf::ecs::SpriteRenderer>(), ecs::EStatus::Ok);
+    ASSERT_EQ(world.build(), ecs::EStatus::Ok);
+
+    constexpr std::uint32_t sprite_count = 40;
+    std::vector<ecs::Entity> created;
+    created.reserve(sprite_count);
+
+    for (std::uint32_t index = 0; index < sprite_count; ++index)
+    {
+        created.push_back(add_sprite(world, varied_sprite(index)));
+    }
+
+    ASSERT_EQ(world.destroy(created[0]), ecs::EStatus::Ok);
+    ASSERT_EQ(world.destroy(created[5]), ecs::EStatus::Ok);
+    ASSERT_EQ(world.destroy(created[10]), ecs::EStatus::Ok);
+    ASSERT_EQ(world.destroy(created[20]), ecs::EStatus::Ok);
+
+    std::vector<rf::ecs::SpriteRenderer> sprites;
+    std::vector<ecs::Entity> entities;
+    world.query<const rf::ecs::SpriteRenderer>().each(
+        [&](ecs::Entity entity, const rf::ecs::SpriteRenderer& sprite)
+        {
+            entities.push_back(entity);
+            sprites.push_back(sprite);
+        });
+    ASSERT_EQ(sprites.size(), sprite_count - 4u);
+
+    bool scrambled = false;
+
+    for (std::size_t index = 1; index < entities.size(); ++index)
+    {
+        if (entities[index].index < entities[index - 1].index)
+        {
+            scrambled = true;
+        }
+    }
+
+    ASSERT_TRUE(scrambled);
+    ASSERT_GE(sprite_run_lengths(world).size(), 2u);
+
+    const std::vector<rf::core::SpriteInstance> expected = hand_scene(sprites, entities);
+    std::vector<rf::core::MaterialDesc> materials;
+    Columns storage;
+    rf::core::RenderScene scene{};
+    storage.bind(scene, static_cast<std::uint32_t>(sprites.size()), materials);
+    Columns first;
+    const std::uint32_t workers[] = {1u, 2u, 3u, 8u};
+
+    for (std::uint32_t count : workers)
+    {
+        rf::ecs::set_extract_workers_for_test(count);
+        ASSERT_EQ(rf::ecs::extract(world, scene), rf::core::EStatus::Ok);
+        ASSERT_TRUE(expect_sprites(scene, expected));
+
+        for (std::uint32_t index = 1; index < scene.sprite_count; ++index)
+        {
+            EXPECT_FALSE(
+                scene.batch_keys[index].entity_index < scene.batch_keys[index - 1].entity_index ||
+                (scene.batch_keys[index].entity_index == scene.batch_keys[index - 1].entity_index &&
+                 scene.batch_keys[index].entity_generation <
+                     scene.batch_keys[index - 1].entity_generation));
+        }
+
+        if (count == 1u)
+        {
+            first = storage;
+        }
+        else
+        {
+            expect_same_columns(storage, first, scene.sprite_count);
+        }
+    }
+}
+
+TEST(ExtractSprites, empty_and_single_sprite_ignore_worker_count)
+{
+    ExtractWorkerGuard guard;
+    const std::uint32_t workers[] = {1u, 2u, 3u, 8u};
+
+    for (std::uint32_t count : workers)
+    {
+        rf::ecs::set_extract_workers_for_test(count);
+        ecs::World empty = make_world(1);
+        ASSERT_EQ(empty.register_component<rf::ecs::SpriteRenderer>(), ecs::EStatus::Ok);
+        ASSERT_EQ(empty.build(), ecs::EStatus::Ok);
+
+        std::vector<rf::core::MaterialDesc> materials;
+        Columns empty_storage;
+        rf::core::RenderScene empty_scene{};
+        empty_storage.bind(empty_scene, 4, materials);
+        empty_scene.sprite_count = 3;
+        empty_storage.positions[0].x = 42.0f;
+        empty_storage.keys[0].entity_index = 77;
+        ASSERT_EQ(rf::ecs::extract(empty, empty_scene), rf::core::EStatus::Ok);
+        EXPECT_EQ(empty_scene.sprite_count, 0u);
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(empty_storage.positions[0].x),
+                  std::bit_cast<std::uint32_t>(42.0f));
+        EXPECT_EQ(empty_storage.keys[0].entity_index, 77u);
+
+        ecs::World single = make_world(1);
+        ASSERT_EQ(single.register_component<rf::ecs::SpriteRenderer>(), ecs::EStatus::Ok);
+        ASSERT_EQ(single.build(), ecs::EStatus::Ok);
+        rf::ecs::SpriteRenderer sprite = make_sprite(4.0f, 2, 0);
+        sprite.rotation = 0.0f;
+        const ecs::Entity entity = add_sprite(single, sprite);
+        Columns single_storage;
+        rf::core::RenderScene single_scene{};
+        single_storage.bind(single_scene, 1, materials);
+        ASSERT_EQ(rf::ecs::extract(single, single_scene), rf::core::EStatus::Ok);
+        ASSERT_TRUE(expect_sprites(single_scene, hand_scene({sprite}, {entity})));
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(single_scene.rotations[0].angle),
+                  std::bit_cast<std::uint32_t>(0.0f));
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(single_scene.rotations[0].cos_angle),
+                  std::bit_cast<std::uint32_t>(1.0f));
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(single_scene.rotations[0].sin_angle),
+                  std::bit_cast<std::uint32_t>(0.0f));
+    }
 }

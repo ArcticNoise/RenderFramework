@@ -422,6 +422,68 @@ namespace
         return renderer != nullptr && std::strstr(renderer, "llvmpipe") != nullptr;
     }
 #endif
+
+#if defined(_WIN32)
+#define RF_GL_TEST_API __stdcall
+#else
+#define RF_GL_TEST_API
+#endif
+
+    int g_ring_draws = 0;
+    int g_ring_fences = 0;
+    int g_ring_buffers = 0;
+    rf::gl::PFNGLDRAWARRAYSINSTANCEDPROC g_ring_draw = nullptr;
+    rf::gl::PFNGLFENCESYNCPROC g_ring_fence = nullptr;
+    rf::gl::PFNGLGENBUFFERSPROC g_ring_gen = nullptr;
+
+    void RF_GL_TEST_API ring_draw(rf::gl::GLenum mode,
+                                  rf::gl::GLint first,
+                                  rf::gl::GLsizei count,
+                                  rf::gl::GLsizei instance_count)
+    {
+        ++g_ring_draws;
+        g_ring_draw(mode, first, count, instance_count);
+    }
+
+    rf::gl::GLsync RF_GL_TEST_API ring_fence(rf::gl::GLenum condition, rf::gl::GLbitfield flags)
+    {
+        ++g_ring_fences;
+        return g_ring_fence(condition, flags);
+    }
+
+    void RF_GL_TEST_API ring_gen(rf::gl::GLsizei n, rf::gl::GLuint* buffers)
+    {
+        ++g_ring_buffers;
+        g_ring_gen(n, buffers);
+    }
+
+    struct RingProbe
+    {
+        RingProbe()
+        {
+            g_ring_draws = 0;
+            g_ring_fences = 0;
+            g_ring_buffers = 0;
+            g_ring_draw = rf::gl::glDrawArraysInstanced;
+            g_ring_fence = rf::gl::glFenceSync;
+            g_ring_gen = rf::gl::glGenBuffers;
+            rf::gl::glDrawArraysInstanced = &ring_draw;
+            rf::gl::glFenceSync = &ring_fence;
+            rf::gl::glGenBuffers = &ring_gen;
+        }
+
+        ~RingProbe()
+        {
+            rf::gl::glDrawArraysInstanced = g_ring_draw;
+            rf::gl::glFenceSync = g_ring_fence;
+            rf::gl::glGenBuffers = g_ring_gen;
+        }
+
+        RingProbe(const RingProbe&) = delete;
+        RingProbe& operator=(const RingProbe&) = delete;
+    };
+
+#undef RF_GL_TEST_API
 } // namespace
 
 TEST(SpriteSubmit, light_type_and_stream_fields_are_not_hashed)
@@ -603,9 +665,6 @@ TEST(SpriteSubmit, draw_validation_covers_edges_without_gl)
     instances.stream.instances = &instances.instance;
     instances.draw.instance_count = 2;
     EXPECT_EQ(instances.submit(), rf::core::EStatus::InvalidArgument);
-    instances.draw.instance_count = 1;
-    instances.instance.world_xx = std::numeric_limits<float>::quiet_NaN();
-    EXPECT_EQ(instances.submit(), rf::core::EStatus::InvalidArgument);
 
     rf::gl::GlDevice small;
     ASSERT_EQ(small.init(cpu_desc(1)), rf::core::EStatus::Ok);
@@ -631,8 +690,8 @@ TEST(SpriteSubmit, draw_validation_covers_edges_without_gl)
 
 TEST(SpriteSubmit, large_range_accepts_finite_edges_and_rejects_the_ends)
 {
-    // 4097 instances is 57358 floats. That crosses more than one validation
-    // block, and the last instance starts after a block boundary.
+    // Capacity is checked before the copy, so a non-finite end does not
+    // change OutOfCapacity. 4097 instances is 57358 words.
     constexpr std::uint32_t count = 4097;
     rf::gl::GlDevice device;
     ASSERT_EQ(device.init(cpu_desc(1)), rf::core::EStatus::Ok);
@@ -673,13 +732,173 @@ TEST(SpriteSubmit, large_range_accepts_finite_edges_and_rejects_the_ends)
     EXPECT_EQ(stream.command_hash(), finite_hash);
     instances[0].world_xx = std::numeric_limits<float>::quiet_NaN();
     const std::uint64_t first_hash = stream.command_hash();
+    EXPECT_EQ(device.submit(stream), rf::core::EStatus::OutOfCapacity);
+    EXPECT_EQ(stream.command_hash(), first_hash);
+    instances[0].world_xx = 0.0f;
+    instances[count - 1u].color_a = std::numeric_limits<float>::infinity();
+    const std::uint64_t last_hash = stream.command_hash();
+    EXPECT_EQ(device.submit(stream), rf::core::EStatus::OutOfCapacity);
+    EXPECT_EQ(stream.command_hash(), last_hash);
+}
+
+TEST(SpriteSubmit, non_finite_prefix_rejects_then_draws)
+{
+    if (!display_is_set())
+    {
+        GTEST_SKIP() << "DISPLAY is unset";
+    }
+
+    request_software_renderer();
+    rf::platform::GlContextDesc context_desc{};
+    context_desc.major = 4;
+    context_desc.minor = 1;
+    context_desc.core_profile = true;
+    context_desc.offscreen = true;
+    context_desc.offscreen_width = 4;
+    context_desc.offscreen_height = 4;
+    rf::platform::GlContext context;
+    const rf::core::EStatus created = context.create(nullptr, context_desc);
+
+    if (created == rf::core::EStatus::BackendFailure)
+    {
+        GTEST_SKIP() << "OpenGL 4.1 core is unavailable";
+    }
+
+    ASSERT_EQ(created, rf::core::EStatus::Ok);
+    ASSERT_EQ(context.make_current(), rf::core::EStatus::Ok);
+    ASSERT_EQ(rf::gl::load_functions(), rf::core::EStatus::Ok);
+
+#if !defined(_WIN32)
+    const char* software = std::getenv("LIBGL_ALWAYS_SOFTWARE");
+
+    if (software != nullptr && software[0] == '1')
+    {
+        ASSERT_TRUE(renderer_is_llvmpipe());
+    }
+
+#endif
+    // 4097 instances is 57358 words, more than one copy block. The last
+    // instance is the tail after a block boundary.
+    constexpr std::uint32_t count = 4097;
+    rf::gl::GlDeviceDesc device_desc{};
+    device_desc.frames_in_flight = 1;
+    device_desc.instance_capacity = count;
+    device_desc.texture_capacity = 4;
+    device_desc.buffer_capacity = 1;
+    device_desc.pipeline_capacity = 1;
+    rf::gl::GlDevice device;
+    ASSERT_EQ(device.init(device_desc), rf::core::EStatus::Ok);
+    rf::core::TextureDesc texture_desc{};
+    texture_desc.width = 1;
+    texture_desc.height = 1;
+    texture_desc.format = rf::core::ETextureFormat::Rgba8Normal;
+    rf::core::TextureHandle normal{};
+    ASSERT_EQ(device.create_texture(texture_desc, normal), rf::core::EStatus::Ok);
+    const std::uint8_t pixels[4] = {128, 255, 128, 255};
+    rf::core::TextureUpload upload{};
+    upload.pixels = pixels;
+    upload.width = 1;
+    upload.height = 1;
+    upload.stride_bytes = 4;
+    ASSERT_EQ(device.upload_texture(normal, upload), rf::core::EStatus::Ok);
+    rf::core::PipelineDesc pipeline_desc{};
+    pipeline_desc.blend = rf::core::EBlendMode::Opaque;
+    rf::core::PipelineHandle pipeline{};
+    ASSERT_EQ(device.create_pipeline(pipeline_desc, pipeline), rf::core::EStatus::Ok);
+    ASSERT_EQ(device.begin_frame(0), rf::core::EStatus::Ok);
+
+    std::vector<rf::core::GpuSpriteInstance> instances(count);
+
+    for (rf::core::GpuSpriteInstance& instance : instances)
+    {
+        fill_finite_edges(instance);
+    }
+
+    rf::core::DrawSpritesCommand draw{};
+    draw.material = rf::core::MaterialHandle{0, 1};
+    draw.pipeline = pipeline;
+    draw.instance_count = count;
+    rf::core::MaterialDesc material{};
+    material.normal = normal;
+    material.blend = rf::core::EBlendMode::Opaque;
+    rf::core::CommandStream stream{};
+    stream.draws = &draw;
+    stream.draw_count = 1;
+    stream.instances = instances.data();
+    stream.instance_count = count;
+    stream.instance_capacity = count;
+    stream.viewport_width = 1;
+    stream.viewport_height = 1;
+    stream.camera.clip[15] = 1.0f;
+    stream.materials = &material;
+    stream.material_count = 1;
+    RingProbe probe;
+    const std::uint64_t finite_hash = stream.command_hash();
+    ASSERT_EQ(device.submit(stream), rf::core::EStatus::Ok);
+    EXPECT_EQ(stream.command_hash(), finite_hash);
+    EXPECT_EQ(rf::gl::glGetError(), 0);
+    EXPECT_EQ(g_ring_draws, 1);
+    EXPECT_EQ(g_ring_fences, 1);
+    EXPECT_EQ(g_ring_buffers, 1);
+
+    instances[0].world_xx = std::numeric_limits<float>::quiet_NaN();
+    const std::uint64_t first_hash = stream.command_hash();
     EXPECT_EQ(device.submit(stream), rf::core::EStatus::InvalidArgument);
     EXPECT_EQ(stream.command_hash(), first_hash);
+    EXPECT_EQ(rf::gl::glGetError(), 0);
+    EXPECT_EQ(g_ring_draws, 1);
+    EXPECT_EQ(g_ring_fences, 1);
+    EXPECT_EQ(g_ring_buffers, 2);
+
     instances[0].world_xx = 0.0f;
     instances[count - 1u].color_a = std::numeric_limits<float>::infinity();
     const std::uint64_t last_hash = stream.command_hash();
     EXPECT_EQ(device.submit(stream), rf::core::EStatus::InvalidArgument);
     EXPECT_EQ(stream.command_hash(), last_hash);
+    EXPECT_EQ(rf::gl::glGetError(), 0);
+    EXPECT_EQ(g_ring_draws, 1);
+    EXPECT_EQ(g_ring_fences, 1);
+    EXPECT_EQ(g_ring_buffers, 2);
+
+    instances[count - 1u].color_a = std::numeric_limits<float>::max();
+    const std::uint64_t restored_hash = stream.command_hash();
+    EXPECT_EQ(restored_hash, finite_hash);
+    ASSERT_EQ(device.submit(stream), rf::core::EStatus::Ok);
+    EXPECT_EQ(stream.command_hash(), restored_hash);
+    EXPECT_EQ(rf::gl::glGetError(), 0);
+    EXPECT_EQ(g_ring_draws, 2);
+    EXPECT_EQ(g_ring_fences, 2);
+    EXPECT_EQ(g_ring_buffers, 2);
+
+    rf::core::GpuSpriteInstance gap[2] = {};
+    fill_finite_edges(gap[0]);
+    fill_sprite(gap[0], 2.0f, 0.0f);
+    gap[1].world_ty = std::numeric_limits<float>::quiet_NaN();
+    rf::core::DrawSpritesCommand gap_draw{};
+    gap_draw.material = rf::core::MaterialHandle{0, 1};
+    gap_draw.pipeline = pipeline;
+    gap_draw.instance_count = 1;
+    rf::core::CommandStream gap_stream{};
+    gap_stream.draws = &gap_draw;
+    gap_stream.draw_count = 1;
+    gap_stream.instances = gap;
+    gap_stream.instance_count = 2;
+    gap_stream.instance_capacity = 2;
+    gap_stream.viewport_width = 1;
+    gap_stream.viewport_height = 1;
+    gap_stream.camera.clip[15] = 1.0f;
+    gap_stream.materials = &material;
+    gap_stream.material_count = 1;
+    const std::uint64_t gap_hash = gap_stream.command_hash();
+    EXPECT_EQ(device.submit(gap_stream), rf::core::EStatus::InvalidArgument);
+    EXPECT_EQ(gap_stream.command_hash(), gap_hash);
+    EXPECT_EQ(rf::gl::glGetError(), 0);
+    EXPECT_EQ(g_ring_draws, 2);
+    EXPECT_EQ(g_ring_fences, 2);
+    gap[1].world_ty = 0.0f;
+    ASSERT_EQ(device.submit(gap_stream), rf::core::EStatus::Ok);
+    EXPECT_EQ(g_ring_draws, 3);
+    EXPECT_EQ(rf::gl::glGetError(), 0);
 }
 
 TEST(SpriteGolden, files_match_the_lighting_formula)

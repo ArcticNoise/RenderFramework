@@ -37,6 +37,42 @@ struct ExtractTag
 };
 ECS_COMPONENT(ExtractTag);
 
+template <std::uint32_t Id>
+struct BoundaryTag
+{
+    std::uint32_t value;
+};
+
+static_assert(std::is_trivially_copyable_v<BoundaryTag<1>>);
+static_assert(std::is_trivially_destructible_v<BoundaryTag<1>>);
+
+namespace ecs
+{
+    template <std::uint32_t Id>
+    struct ComponentTraits<BoundaryTag<Id>>
+    {
+        static constexpr const char* name()
+        {
+            static_assert(Id >= 1u && Id <= 7u);
+            constexpr const char* labels[] = {
+                "BoundaryTag1",
+                "BoundaryTag2",
+                "BoundaryTag3",
+                "BoundaryTag4",
+                "BoundaryTag5",
+                "BoundaryTag6",
+                "BoundaryTag7",
+            };
+            return labels[Id - 1u];
+        }
+
+        static constexpr EComponentFlags flags()
+        {
+            return EComponentFlags::None;
+        }
+    };
+} // namespace ecs
+
 namespace
 {
     struct StampSpriteX
@@ -1107,5 +1143,255 @@ TEST(ExtractSprites, empty_and_single_sprite_ignore_worker_count)
                   std::bit_cast<std::uint32_t>(1.0f));
         EXPECT_EQ(std::bit_cast<std::uint32_t>(single_scene.rotations[0].sin_angle),
                   std::bit_cast<std::uint32_t>(0.0f));
+    }
+}
+
+namespace
+{
+    bool entity_before(ecs::Entity left, ecs::Entity right)
+    {
+        if (left.index != right.index)
+        {
+            return left.index < right.index;
+        }
+
+        return left.generation < right.generation;
+    }
+
+    bool entities_ordered(const std::vector<ecs::Entity>& entities,
+                          std::uint32_t begin,
+                          std::uint32_t end)
+    {
+        for (std::uint32_t index = begin + 1u; index < end; ++index)
+        {
+            if (entity_before(entities[index], entities[index - 1u]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    std::uint32_t worker_run_begin(std::uint32_t index, std::uint32_t count, std::uint32_t ranges)
+    {
+        const std::uint32_t base = count / ranges;
+        const std::uint32_t extra = count % ranges;
+
+        if (index < extra)
+        {
+            return index * (base + 1u);
+        }
+
+        return extra * (base + 1u) + (index - extra) * base;
+    }
+
+    template <std::uint32_t Id>
+    bool add_tag_if(ecs::World& world, ecs::Entity entity, std::uint32_t id, ecs::EStatus& status)
+    {
+        if (id != Id)
+        {
+            return false;
+        }
+
+        status = world.add(entity, BoundaryTag<Id>{id});
+        return true;
+    }
+
+    void add_boundary_tag(ecs::World& world, ecs::Entity entity, std::uint32_t id)
+    {
+        ecs::EStatus status = ecs::EStatus::InvalidEntity;
+        const bool matched =
+            add_tag_if<1>(world, entity, id, status) || add_tag_if<2>(world, entity, id, status) ||
+            add_tag_if<3>(world, entity, id, status) || add_tag_if<4>(world, entity, id, status) ||
+            add_tag_if<5>(world, entity, id, status) || add_tag_if<6>(world, entity, id, status) ||
+            add_tag_if<7>(world, entity, id, status);
+        EXPECT_TRUE(matched);
+        EXPECT_EQ(status, ecs::EStatus::Ok);
+    }
+
+    template <std::uint32_t Id>
+    bool register_tag_if(ecs::World& world, std::uint32_t id, ecs::EStatus& status)
+    {
+        if (id != Id)
+        {
+            return false;
+        }
+
+        status = world.register_component<BoundaryTag<Id>>();
+        return true;
+    }
+
+    void register_boundary_tag(ecs::World& world, std::uint32_t id)
+    {
+        ecs::EStatus status = ecs::EStatus::InvalidEntity;
+        const bool matched =
+            register_tag_if<1>(world, id, status) || register_tag_if<2>(world, id, status) ||
+            register_tag_if<3>(world, id, status) || register_tag_if<4>(world, id, status) ||
+            register_tag_if<5>(world, id, status) || register_tag_if<6>(world, id, status) ||
+            register_tag_if<7>(world, id, status);
+        EXPECT_TRUE(matched);
+        EXPECT_EQ(status, ecs::EStatus::Ok);
+    }
+
+    ecs::World make_single_run_unsorted()
+    {
+        ecs::World world = make_world(1);
+        EXPECT_EQ(world.register_component<rf::ecs::SpriteRenderer>(), ecs::EStatus::Ok);
+        EXPECT_EQ(world.build(), ecs::EStatus::Ok);
+        const ecs::Entity first = add_sprite(world, varied_sprite(1));
+        EXPECT_EQ(add_sprite(world, varied_sprite(2)).is_null(), false);
+        EXPECT_EQ(world.destroy(first), ecs::EStatus::Ok);
+        EXPECT_EQ(add_sprite(world, varied_sprite(3)).is_null(), false);
+        return world;
+    }
+
+    ecs::World make_boundary_world(std::uint32_t workers)
+    {
+        ecs::World world = make_world(1);
+        EXPECT_EQ(world.register_component<rf::ecs::SpriteRenderer>(), ecs::EStatus::Ok);
+
+        for (std::uint32_t id = 1u; id < workers; ++id)
+        {
+            register_boundary_tag(world, id);
+        }
+
+        EXPECT_EQ(world.build(), ecs::EStatus::Ok);
+
+        std::vector<std::vector<ecs::Entity>> groups(workers);
+        constexpr std::uint32_t per_group = 2u;
+
+        for (std::uint32_t slot = 0u; slot < per_group; ++slot)
+        {
+            const ecs::Entity entity = world.create();
+            EXPECT_FALSE(entity.is_null());
+            add_boundary_tag(world, entity, workers - 1u);
+            groups[workers - 1u].push_back(entity);
+        }
+
+        for (std::uint32_t slot = 0u; slot < per_group; ++slot)
+        {
+            const ecs::Entity entity = world.create();
+            EXPECT_FALSE(entity.is_null());
+            groups[0].push_back(entity);
+        }
+
+        for (std::uint32_t group = 1u; group + 1u < workers; ++group)
+        {
+            for (std::uint32_t slot = 0u; slot < per_group; ++slot)
+            {
+                const ecs::Entity entity = world.create();
+                EXPECT_FALSE(entity.is_null());
+                add_boundary_tag(world, entity, group);
+                groups[group].push_back(entity);
+            }
+        }
+
+        std::uint32_t sprite_index = 0u;
+
+        for (std::uint32_t group = 0u; group < workers; ++group)
+        {
+            for (ecs::Entity entity : groups[group])
+            {
+                EXPECT_EQ(world.add(entity, varied_sprite(sprite_index)), ecs::EStatus::Ok);
+                ++sprite_index;
+            }
+        }
+
+        return world;
+    }
+
+    void expect_boundary_fixture(ecs::World& world, std::uint32_t workers)
+    {
+        std::vector<ecs::Entity> entities;
+        world.query<const rf::ecs::SpriteRenderer>().each(
+            [&](ecs::Entity entity, const rf::ecs::SpriteRenderer&)
+            {
+                entities.push_back(entity);
+            });
+        const std::vector<std::uint32_t> runs = sprite_run_lengths(world);
+
+        if (workers == 1u)
+        {
+            ASSERT_EQ(runs.size(), 1u);
+            ASSERT_FALSE(
+                entities_ordered(entities, 0u, static_cast<std::uint32_t>(entities.size())));
+            return;
+        }
+
+        ASSERT_EQ(runs.size(), workers);
+        std::vector<std::uint32_t> offsets(runs.size() + 1u, 0u);
+
+        for (std::uint32_t index = 0u; index < runs.size(); ++index)
+        {
+            offsets[index + 1u] = offsets[index] + runs[index];
+        }
+
+        ASSERT_EQ(offsets.back(), entities.size());
+        const auto run_count = static_cast<std::uint32_t>(runs.size());
+        bool boundary_break = false;
+
+        for (std::uint32_t worker = 0u; worker < workers; ++worker)
+        {
+            const std::uint32_t run_begin = worker_run_begin(worker, run_count, workers);
+            const std::uint32_t run_end = worker_run_begin(worker + 1u, run_count, workers);
+            const std::uint32_t begin = offsets[run_begin];
+            const std::uint32_t end = offsets[run_end];
+            EXPECT_TRUE(entities_ordered(entities, begin, end));
+
+            if (worker > 0u)
+            {
+                if (entity_before(entities[begin], entities[begin - 1u]))
+                {
+                    boundary_break = true;
+                }
+            }
+        }
+
+        EXPECT_TRUE(boundary_break);
+    }
+
+    void expect_extract_orders_fixture(ecs::World& world)
+    {
+        std::vector<rf::ecs::SpriteRenderer> sprites;
+        std::vector<ecs::Entity> entities;
+        world.query<const rf::ecs::SpriteRenderer>().each(
+            [&](ecs::Entity entity, const rf::ecs::SpriteRenderer& sprite)
+            {
+                entities.push_back(entity);
+                sprites.push_back(sprite);
+            });
+        const std::vector<rf::core::SpriteInstance> expected = hand_scene(sprites, entities);
+        std::vector<rf::core::MaterialDesc> materials;
+        Columns storage;
+        rf::core::RenderScene scene{};
+        storage.bind(scene, static_cast<std::uint32_t>(sprites.size()), materials);
+        ASSERT_EQ(rf::ecs::extract(world, scene), rf::core::EStatus::Ok);
+        ASSERT_TRUE(expect_sprites(scene, expected));
+
+        for (std::uint32_t index = 1u; index < scene.sprite_count; ++index)
+        {
+            const bool inverted =
+                scene.batch_keys[index].entity_index < scene.batch_keys[index - 1u].entity_index ||
+                (scene.batch_keys[index].entity_index ==
+                     scene.batch_keys[index - 1u].entity_index &&
+                 scene.batch_keys[index].entity_generation <
+                     scene.batch_keys[index - 1u].entity_generation);
+            EXPECT_FALSE(inverted);
+        }
+    }
+} // namespace
+
+TEST(ExtractSprites, unordered_across_worker_boundary_still_sorts)
+{
+    ExtractWorkerGuard guard;
+    const std::uint32_t workers[] = {1u, 2u, 3u, 8u};
+
+    for (std::uint32_t count : workers)
+    {
+        rf::ecs::set_extract_workers_for_test(count);
+        ecs::World world = count == 1u ? make_single_run_unsorted() : make_boundary_world(count);
+        expect_boundary_fixture(world, count);
+        expect_extract_orders_fixture(world);
     }
 }

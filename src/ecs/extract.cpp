@@ -87,9 +87,9 @@ namespace
         }
     }
 
-    void order_columns(RenderScene& scene, std::uint32_t count)
+    void order_columns(RenderScene& scene, std::uint32_t count, bool ordered)
     {
-        if (count < 2u || identity_ordered(scene.batch_keys, count))
+        if (count < 2u || ordered)
         {
             return;
         }
@@ -328,6 +328,9 @@ namespace
     {
         std::uint32_t run_begin = 0;
         std::uint32_t run_end = 0;
+        std::uint32_t out_begin = 0;
+        std::uint32_t out_end = 0;
+        std::uint8_t ordered = 0;
     };
 
     struct FillScratch
@@ -342,7 +345,7 @@ namespace
         const SpriteRun* runs = nullptr;
         const ::ecs::Entity* ties = nullptr;
         RenderScene* scene = nullptr;
-        const FillSpan* spans = nullptr;
+        FillSpan* spans = nullptr;
     };
 
     std::uint32_t g_extract_worker_limit = 0;
@@ -353,15 +356,27 @@ namespace
         return scratch;
     }
 
-    void fill_runs(const SpriteRun* runs,
+    bool fill_runs(const SpriteRun* runs,
                    std::uint32_t begin,
                    std::uint32_t end,
                    const ::ecs::Entity* ties,
                    RenderScene& scene)
     {
+        std::uint32_t out_begin = 0;
+        std::uint32_t out_end = 0;
+        bool any = false;
+
         for (std::uint32_t run_index = begin; run_index < end; ++run_index)
         {
             const SpriteRun& run = runs[run_index];
+
+            if (!any)
+            {
+                out_begin = run.out_begin;
+                any = true;
+            }
+
+            out_end = run.out_begin + run.count;
 
             for (std::uint32_t local = 0; local < run.count; ++local)
             {
@@ -370,13 +385,45 @@ namespace
                 write_columns(scene, index, run.sprites[local], entity.index, entity.generation);
             }
         }
+
+        if (!any || out_end - out_begin < 2u)
+        {
+            return true;
+        }
+
+        return identity_ordered(scene.batch_keys + out_begin, out_end - out_begin);
     }
 
     void run_fill(void* opaque, std::uint32_t worker)
     {
-        const FillCtx* ctx = static_cast<const FillCtx*>(opaque);
-        const FillSpan span = ctx->spans[worker];
-        fill_runs(ctx->runs, span.run_begin, span.run_end, ctx->ties, *ctx->scene);
+        FillCtx* ctx = static_cast<FillCtx*>(opaque);
+        FillSpan& span = ctx->spans[worker];
+        span.ordered =
+            fill_runs(ctx->runs, span.run_begin, span.run_end, ctx->ties, *ctx->scene) ? 1u : 0u;
+    }
+
+    bool spans_ordered(const RenderScene& scene, const FillSpan* spans, std::uint32_t ranges)
+    {
+        for (std::uint32_t worker = 0u; worker < ranges; ++worker)
+        {
+            if (spans[worker].ordered == 0u)
+            {
+                return false;
+            }
+        }
+
+        for (std::uint32_t worker = 1u; worker < ranges; ++worker)
+        {
+            const std::uint32_t previous = spans[worker - 1u].out_end - 1u;
+            const std::uint32_t next = spans[worker].out_begin;
+
+            if (identity_less(scene.batch_keys[next], scene.batch_keys[previous]))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     std::uint32_t worker_ranges(std::uint32_t run_count)
@@ -409,7 +456,6 @@ namespace
 
     std::uint32_t record_runs(::ecs::World& world, FillScratch& scratch, std::uint32_t count)
     {
-        scratch.ties.resize(count);
         scratch.runs.clear();
 
         if (count == 0u)
@@ -417,12 +463,18 @@ namespace
             return 0u;
         }
 
+        if (scratch.ties.size() < count)
+        {
+            scratch.ties.resize(count);
+        }
+
+        ::ecs::Entity* const ties = scratch.ties.data();
         const SpriteRenderer* base = nullptr;
         std::uint32_t length = 0;
         std::uint32_t out = 0;
         std::uint32_t run_out = 0;
         world.query<const SpriteRenderer>().each(
-            [&](::ecs::Entity entity, const SpriteRenderer& sprite)
+            [&](const ::ecs::Entity& entity, const SpriteRenderer& sprite)
             {
                 const SpriteRenderer* pointer = &sprite;
 
@@ -434,15 +486,12 @@ namespace
                     }
 
                     base = pointer;
-                    length = 1u;
+                    length = 0u;
                     run_out = out;
                 }
-                else
-                {
-                    ++length;
-                }
 
-                scratch.ties[out] = entity;
+                ties[out] = entity;
+                ++length;
                 ++out;
             });
 
@@ -454,27 +503,32 @@ namespace
         return out;
     }
 
-    void fill_recorded(RenderScene& scene, FillScratch& scratch)
+    bool fill_recorded(RenderScene& scene, FillScratch& scratch)
     {
         const std::uint32_t run_count = static_cast<std::uint32_t>(scratch.runs.size());
         const std::uint32_t ranges = worker_ranges(run_count);
 
         if (ranges <= 1u)
         {
-            fill_runs(scratch.runs.data(), 0u, run_count, scratch.ties.data(), scene);
-            return;
+            return fill_runs(scratch.runs.data(), 0u, run_count, scratch.ties.data(), scene);
         }
 
         scratch.spans.resize(ranges);
 
         for (std::uint32_t worker = 0; worker < ranges; ++worker)
         {
-            scratch.spans[worker].run_begin = span_begin(worker, run_count, ranges);
-            scratch.spans[worker].run_end = span_begin(worker + 1u, run_count, ranges);
+            FillSpan& span = scratch.spans[worker];
+            span.run_begin = span_begin(worker, run_count, ranges);
+            span.run_end = span_begin(worker + 1u, run_count, ranges);
+            span.out_begin = scratch.runs[span.run_begin].out_begin;
+            const SpriteRun& last = scratch.runs[span.run_end - 1u];
+            span.out_end = last.out_begin + last.count;
+            span.ordered = 0;
         }
 
         FillCtx ctx{scratch.runs.data(), scratch.ties.data(), &scene, scratch.spans.data()};
         worker_pool().run(ranges, run_fill, &ctx);
+        return spans_ordered(scene, scratch.spans.data(), ranges);
     }
 } // namespace
 
@@ -507,8 +561,8 @@ namespace rf::ecs
         FillScratch& scratch = fill_scratch();
         const std::uint32_t written =
             record_runs(world, scratch, static_cast<std::uint32_t>(found));
-        fill_recorded(scene, scratch);
-        order_columns(scene, written);
+        const bool ordered = fill_recorded(scene, scratch);
+        order_columns(scene, written, ordered);
         scene.sprite_count = written;
         return rf::core::EStatus::Ok;
     }

@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#endif
 #include <rf/core/EBlendMode.hpp>
 #include <rf/core/ELightType.hpp>
 #include <rf/core/EStatus.hpp>
@@ -74,6 +77,7 @@ namespace
     constexpr rf::gl::GLenum k_blend_dst_alpha = 0x80CA;
 
     static_assert(sizeof(rf::core::GpuSpriteInstance) == k_instance_stride);
+    static_assert(k_instance_stride % sizeof(std::uint32_t) == 0);
 
     bool finite_channel(float value)
     {
@@ -221,15 +225,68 @@ namespace
         return rf::core::EStatus::Ok;
     }
 
-    // Exponent 0xff is NaN or an infinity. The inner loop has no exit so it vectorizes.
-    bool instances_finite(const rf::core::GpuSpriteInstance* instances, std::uint32_t count)
+    // Exponent 0xff is NaN or an infinity. MSVC left the fused copy scalar, so x86
+    // stores each cache line with SSE2. The check stays outside the inner loop.
+    // The word count is a multiple of 14, so the tail is scalar.
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    bool copy_finite_instances(const unsigned char* src, unsigned char* dst, std::size_t word_count)
     {
-        constexpr std::size_t k_words = sizeof(rf::core::GpuSpriteInstance) / sizeof(std::uint32_t);
-        static_assert(sizeof(rf::core::GpuSpriteInstance) == k_words * sizeof(std::uint32_t));
+        constexpr std::size_t k_block = 4096;
+        constexpr std::size_t k_line = 64;
+        const __m128i exponent = _mm_set1_epi32(0x7f800000);
+        const std::size_t bytes = word_count * sizeof(std::uint32_t);
+        std::size_t offset = 0;
+
+        while (offset + k_block <= bytes)
+        {
+            __m128i bad = _mm_setzero_si128();
+
+            for (std::size_t index = 0; index < k_block; index += k_line)
+            {
+                const unsigned char* in = src + offset + index;
+                unsigned char* out = dst + offset + index;
+                const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in));
+                const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + 16));
+                const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + 32));
+                const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + 48));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out), v0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 16), v1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 32), v2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 48), v3);
+                bad = _mm_or_si128(bad, _mm_cmpeq_epi32(_mm_and_si128(v0, exponent), exponent));
+                bad = _mm_or_si128(bad, _mm_cmpeq_epi32(_mm_and_si128(v1, exponent), exponent));
+                bad = _mm_or_si128(bad, _mm_cmpeq_epi32(_mm_and_si128(v2, exponent), exponent));
+                bad = _mm_or_si128(bad, _mm_cmpeq_epi32(_mm_and_si128(v3, exponent), exponent));
+            }
+
+            if (_mm_movemask_epi8(bad) != 0)
+            {
+                return false;
+            }
+
+            offset += k_block;
+        }
+
+        constexpr std::uint32_t k_exponent = 0x7f800000u;
+        std::uint32_t bad = 0;
+
+        for (std::size_t index = offset / sizeof(std::uint32_t); index < word_count; ++index)
+        {
+            std::uint32_t bits = 0;
+            const std::size_t byte = index * sizeof(bits);
+            std::memcpy(&bits, src + byte, sizeof(bits));
+            std::memcpy(dst + byte, &bits, sizeof(bits));
+            const std::uint32_t diff = (bits & k_exponent) ^ k_exponent;
+            bad |= (diff - 1u) >> 31;
+        }
+
+        return bad == 0;
+    }
+#else
+    bool copy_finite_instances(const unsigned char* src, unsigned char* dst, std::size_t word_count)
+    {
         constexpr std::size_t k_block = 1024;
         constexpr std::uint32_t k_exponent = 0x7f800000u;
-        const auto* bytes = reinterpret_cast<const unsigned char*>(instances);
-        const std::size_t word_count = static_cast<std::size_t>(count) * k_words;
         std::size_t offset = 0;
 
         while (offset + k_block <= word_count)
@@ -239,8 +296,11 @@ namespace
             for (std::size_t index = 0; index < k_block; ++index)
             {
                 std::uint32_t bits = 0;
-                std::memcpy(&bits, bytes + (offset + index) * sizeof(bits), sizeof(bits));
-                bad |= static_cast<std::uint32_t>((bits & k_exponent) == k_exponent);
+                const std::size_t byte = (offset + index) * sizeof(bits);
+                std::memcpy(&bits, src + byte, sizeof(bits));
+                std::memcpy(dst + byte, &bits, sizeof(bits));
+                const std::uint32_t diff = (bits & k_exponent) ^ k_exponent;
+                bad |= (diff - 1u) >> 31;
             }
 
             if (bad != 0)
@@ -256,12 +316,16 @@ namespace
         for (std::size_t index = offset; index < word_count; ++index)
         {
             std::uint32_t bits = 0;
-            std::memcpy(&bits, bytes + index * sizeof(bits), sizeof(bits));
-            bad |= static_cast<std::uint32_t>((bits & k_exponent) == k_exponent);
+            const std::size_t byte = index * sizeof(bits);
+            std::memcpy(&bits, src + byte, sizeof(bits));
+            std::memcpy(dst + byte, &bits, sizeof(bits));
+            const std::uint32_t diff = (bits & k_exponent) ^ k_exponent;
+            bad |= (diff - 1u) >> 31;
         }
 
         return bad == 0;
     }
+#endif
 
     struct SpriteLocations
     {
@@ -1075,12 +1139,6 @@ void main()
             {
                 return rf::core::EStatus::InvalidArgument;
             }
-
-            if (draw.instance_count > 0 &&
-                !instances_finite(stream.instances + draw.first_instance, draw.instance_count))
-            {
-                return rf::core::EStatus::InvalidArgument;
-            }
         }
 
         if (stream.instance_count > instance_capacity_)
@@ -1506,13 +1564,21 @@ void main()
             return rf::core::EStatus::BackendFailure;
         }
 
-        std::memcpy(mapped, instances, static_cast<std::size_t>(bytes));
+        constexpr std::size_t k_words = k_instance_stride / sizeof(std::uint32_t);
+        const bool finite = copy_finite_instances(reinterpret_cast<const unsigned char*>(instances),
+                                                  static_cast<unsigned char*>(mapped),
+                                                  static_cast<std::size_t>(count) * k_words);
         const rf::gl::GLboolean unmapped = rf::gl::glUnmapBuffer(k_array_buffer);
 
         if (unmapped == 0 || drain_errors())
         {
             drain_errors();
             return rf::core::EStatus::BackendFailure;
+        }
+
+        if (!finite)
+        {
+            return rf::core::EStatus::InvalidArgument;
         }
 
         instance_ring_ = (segment + 1u) % k_instance_ring;

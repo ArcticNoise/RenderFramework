@@ -22,7 +22,7 @@ Rendering.Backend.OpenGL  -->  Rendering.Core
 
 Core does not include `src/gl` or `<ecs/...>`. The ECS module does not include OpenGL. The backend does not include `<ecs/...>`.
 
-ECSFramework is a git submodule at `third_party/ECSFramework`, pin `a739570b36535030a8b6eadec13f26767a5c1464`. CMake always consumes it with `add_subdirectory(third_party/ECSFramework)` and links `Rendering.ECS` to the alias `ECSFramework::ECSFramework`. That project's default artifact is a static library (`ECS_BUILD_SHARED` off). Configure fails when the checkout is absent.
+ECSFramework is a git submodule at `third_party/ECSFramework`, pin `5a3c92a2fe10d609532456c2f3bb6b3c86c5eb42`. CMake always consumes it with `add_subdirectory(third_party/ECSFramework)` and links `Rendering.ECS` to the alias `ECSFramework::ECSFramework`. That project's default artifact is a static library (`ECS_BUILD_SHARED` off). Configure fails when the checkout is absent.
 
 ## Determinism contract
 
@@ -1496,17 +1496,17 @@ rf::core::EStatus extract(::ecs::World& world, rf::core::RenderScene& scene);
 
 `extract`:
 
-- queries every live `SpriteRenderer` with `world.query<const SpriteRenderer>()`. Inside `ExtractSprites::update` that query is the system's declared read. Outside a system it is the same query
+- queries every enabled `SpriteRenderer` with `world.query<const SpriteRenderer>()`. A disabled entity stays alive and is not visited. Inside `ExtractSprites::update` that query is the system's declared read. Outside a system it is the same query
 - writes the same columns `fill_sprites` would write for those field values, including `entity.index` and `entity.generation` in `batch_keys`. Position, size, uv, color, and angle bits are copied, including `-0` and non-finite values. `cos_angle` and `sin_angle` follow the sprite-column rule. `extract` does not validate materials or finiteness and does not build a `SpriteInstance`
-- the calling thread walks the query and records each contiguous run of `SpriteRenderer` storage (base pointer, output offset, and length) plus the entity tie-break. That walk does not read sprite fields. The recorded pointers address chunk storage. `extract` does not add, remove, or destroy, so that storage is not relocated until the call returns
+- the calling thread calls `each_chunk` and records one run per callback: the column base, the run's entity array, the output offset, and the length. `ColumnSpan::stride()` is the step used to index that column. The walk does not read sprite fields. A chunk with a disabled row is several runs. The entity and column pointers stay valid until the next structural change on that world. The pass records no commands, so workers may read the runs after the walk returns
 - workers then write every column for disjoint groups of those runs, including `cos_angle` and `sin_angle`. Each worker records whether its output span is ordered by `(entity_index, entity_generation)`. The group count is `min(hardware_concurrency, run count)`. A reported concurrency of 0 is one thread. One group is written on the caller. Angle 0 stores `cos_angle` 1 and `sin_angle` +0. The pair otherwise matches the sprite-column rule
 - after the workers join, the caller compares the last key of each span with the first key of the next. When every span and every boundary is ordered, the prefix stays. Otherwise the caller permutes it to the order `std::stable_sort` would produce. The permute moves `cos_angle` and `sin_angle` with the angle
 - does not read or write `camera` or the material arrays
-- does not allocate the sprite columns. The run list and tie-break scratch are reused on the calling thread. A permute temporary may allocate when the prefix is not already ordered, and it is freed before return
-- returns `OutOfCapacity` when the live count is greater than `sprite_capacity`, and leaves the scene unchanged. Capacity `0` rejects a live count of `1` before a null column is considered
-- returns `InvalidArgument` when the live count is greater than 0 and a column is null, in the `fill_sprites` order, and leaves the scene unchanged
+- does not allocate the sprite columns. The run list is reused on the calling thread. A permute temporary may allocate when the prefix is not already ordered, and it is freed before return
+- returns `OutOfCapacity` when the query count is greater than `sprite_capacity`, and leaves the scene unchanged. Capacity `0` rejects a query count of `1` before a null column is considered
+- returns `InvalidArgument` when the query count is greater than 0 and a column is null, in the `fill_sprites` order, and leaves the scene unchanged
 - returns `Ok` and sets `sprite_count` to 0 when the query is empty. It does not write sprite elements
-- returns `Ok` and sets `sprite_count` to the live count after a successful write. Elements at indexes greater than or equal to that count are left unchanged
+- returns `Ok` and sets `sprite_count` to the query count after a successful write. Elements at indexes greater than or equal to that count are left unchanged
 
 Outside `update`, structural changes inside `query().each()` are deferred until the outermost iteration returns. Extraction only reads, so it records no commands. A stale entity is not visited. A test destroys an entity, recycles the index with a new generation, and checks that the tie key uses the new generation.
 
@@ -1702,7 +1702,7 @@ Proposed caps, used by those budgets: 256 lights, 16 lights per tile, 4 directio
 - `command_hash` is FNV-1a 64 over the canonical stream, on the calling thread. It does not call `World::state_hash()`. `ranges_used` is not part of that hash.
 - `GpuSpriteInstance` is 14 floats (56 bytes). The draw pipeline index is the blend slot: `Opaque` 0, `Alpha` 1, `Premultiplied` 2.
 - `thread_count == 1` fills instances on the caller and does not spawn. A greater count packs keys on `ranges_used` workers. A counting-sort scene, including one with at most 64 `(pass, layer, pipeline)` groups, writes `out.instances` from those workers using the stored sine and cosine. Every remaining scene sorts on the caller, fills scratch, and copies it. The caller hashes. `ranges_used` is `min(thread_count, sprite_count)` when there are sprites.
-- ECSFramework pin `a739570b36535030a8b6eadec13f26767a5c1464`, target `ECSFramework::ECSFramework`, via `add_subdirectory`. `Rendering.ECS` always links that alias.
+- ECSFramework pin `5a3c92a2fe10d609532456c2f3bb6b3c86c5eb42`, target `ECSFramework::ECSFramework`, via `add_subdirectory`. `Rendering.ECS` always links that alias.
 - `SceneBinding` stays, as a singleton, and is listed in `ExtractSprites`'s `Reads`. `singleton<T>()` returns `const T*`. `SystemContext` has no caller pointer.
 
 ## Open questions

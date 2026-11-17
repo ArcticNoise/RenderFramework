@@ -129,7 +129,7 @@ elseif(UNIX)
     target_link_libraries(Rendering.Backend.OpenGL PUBLIC X11::X11 OpenGL::GL)
 endif()
 
-# Pin a739570b36535030a8b6eadec13f26767a5c1464. The alias is created by that
+# Pin 5a3c92a2fe10d609532456c2f3bb6b3c86c5eb42. The alias is created by that
 # project's CMakeLists. A missing checkout fails configure.
 set(RF_ECS_FRAMEWORK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ECSFramework")
 set(ECS_BUILD_TESTS OFF CACHE BOOL "" FORCE)

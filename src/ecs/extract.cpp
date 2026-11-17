@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <rf/core/render_scene.hpp>
@@ -320,8 +321,10 @@ namespace
     struct SpriteRun
     {
         const SpriteRenderer* sprites = nullptr;
+        const ::ecs::Entity* entities = nullptr;
         std::uint32_t out_begin = 0;
         std::uint32_t count = 0;
+        std::uint32_t stride = 0;
     };
 
     struct FillSpan
@@ -336,14 +339,12 @@ namespace
     struct FillScratch
     {
         std::vector<SpriteRun> runs;
-        std::vector<::ecs::Entity> ties;
         std::vector<FillSpan> spans;
     };
 
     struct FillCtx
     {
         const SpriteRun* runs = nullptr;
-        const ::ecs::Entity* ties = nullptr;
         RenderScene* scene = nullptr;
         FillSpan* spans = nullptr;
     };
@@ -356,10 +357,16 @@ namespace
         return scratch;
     }
 
+    const SpriteRenderer& run_sprite(const SpriteRun& run, std::uint32_t local)
+    {
+        const auto* bytes = reinterpret_cast<const std::byte*>(run.sprites);
+        return *reinterpret_cast<const SpriteRenderer*>(bytes + static_cast<std::size_t>(local) *
+                                                                    run.stride);
+    }
+
     bool fill_runs(const SpriteRun* runs,
                    std::uint32_t begin,
                    std::uint32_t end,
-                   const ::ecs::Entity* ties,
                    RenderScene& scene)
     {
         std::uint32_t out_begin = 0;
@@ -381,8 +388,12 @@ namespace
             for (std::uint32_t local = 0; local < run.count; ++local)
             {
                 const std::uint32_t index = run.out_begin + local;
-                const ::ecs::Entity entity = ties[index];
-                write_columns(scene, index, run.sprites[local], entity.index, entity.generation);
+                const ::ecs::Entity entity = run.entities[local];
+                write_columns(scene,
+                              index,
+                              run_sprite(run, local),
+                              entity.index,
+                              entity.generation);
             }
         }
 
@@ -398,8 +409,7 @@ namespace
     {
         FillCtx* ctx = static_cast<FillCtx*>(opaque);
         FillSpan& span = ctx->spans[worker];
-        span.ordered =
-            fill_runs(ctx->runs, span.run_begin, span.run_end, ctx->ties, *ctx->scene) ? 1u : 0u;
+        span.ordered = fill_runs(ctx->runs, span.run_begin, span.run_end, *ctx->scene) ? 1u : 0u;
     }
 
     bool spans_ordered(const RenderScene& scene, const FillSpan* spans, std::uint32_t ranges)
@@ -463,43 +473,19 @@ namespace
             return 0u;
         }
 
-        if (scratch.ties.size() < count)
-        {
-            scratch.ties.resize(count);
-        }
-
-        ::ecs::Entity* const ties = scratch.ties.data();
-        const SpriteRenderer* base = nullptr;
-        std::uint32_t length = 0;
         std::uint32_t out = 0;
-        std::uint32_t run_out = 0;
-        world.query<const SpriteRenderer>().each(
-            [&](const ::ecs::Entity& entity, const SpriteRenderer& sprite)
+        // Entity and column pointers stay valid until the next structural change
+        // on this world. This pass only reads, so workers may use the runs after
+        // each_chunk returns.
+        world.query<const SpriteRenderer>().each_chunk(
+            [&](std::uint32_t run_count,
+                const ::ecs::Entity* entities,
+                ::ecs::ColumnSpan<const SpriteRenderer> column)
             {
-                const SpriteRenderer* pointer = &sprite;
-
-                if (length == 0u || pointer != base + length)
-                {
-                    if (length != 0u)
-                    {
-                        scratch.runs.push_back(SpriteRun{base, run_out, length});
-                    }
-
-                    base = pointer;
-                    length = 0u;
-                    run_out = out;
-                }
-
-                ties[out] = entity;
-                ++length;
-                ++out;
+                scratch.runs.push_back(
+                    SpriteRun{column.data(), entities, out, run_count, column.stride()});
+                out += run_count;
             });
-
-        if (length != 0u)
-        {
-            scratch.runs.push_back(SpriteRun{base, run_out, length});
-        }
-
         return out;
     }
 
@@ -510,7 +496,7 @@ namespace
 
         if (ranges <= 1u)
         {
-            return fill_runs(scratch.runs.data(), 0u, run_count, scratch.ties.data(), scene);
+            return fill_runs(scratch.runs.data(), 0u, run_count, scene);
         }
 
         scratch.spans.resize(ranges);
@@ -526,7 +512,7 @@ namespace
             span.ordered = 0;
         }
 
-        FillCtx ctx{scratch.runs.data(), scratch.ties.data(), &scene, scratch.spans.data()};
+        FillCtx ctx{scratch.runs.data(), &scene, scratch.spans.data()};
         worker_pool().run(ranges, run_fill, &ctx);
         return spans_ordered(scene, scratch.spans.data(), ranges);
     }

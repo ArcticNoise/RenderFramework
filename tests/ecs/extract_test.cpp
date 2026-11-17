@@ -1382,6 +1382,119 @@ namespace
     }
 } // namespace
 
+TEST(ExtractSprites, disabled_rows_are_omitted_and_ordered)
+{
+    ExtractWorkerGuard guard;
+    ecs::World world = make_world(1);
+    ASSERT_EQ(world.register_component<rf::ecs::SpriteRenderer>(), ecs::EStatus::Ok);
+    ASSERT_EQ(world.build(), ecs::EStatus::Ok);
+
+    constexpr std::uint32_t sprite_count = 16;
+    std::vector<rf::ecs::SpriteRenderer> sprites;
+    std::vector<ecs::Entity> entities;
+    sprites.reserve(sprite_count);
+    entities.reserve(sprite_count);
+
+    for (std::uint32_t index = 0; index < sprite_count; ++index)
+    {
+        sprites.push_back(varied_sprite(index));
+        entities.push_back(add_sprite(world, sprites.back()));
+    }
+
+    std::uint32_t chunks = 0;
+    std::uint32_t rows = 0;
+    world.query<const rf::ecs::SpriteRenderer>().each_chunk(
+        [&](std::uint32_t count,
+            const ecs::Entity*,
+            ecs::ColumnSpan<const rf::ecs::SpriteRenderer> column)
+        {
+            ++chunks;
+            rows += count;
+            EXPECT_EQ(column.stride(), sizeof(rf::ecs::SpriteRenderer));
+        });
+    ASSERT_EQ(chunks, 1u);
+    ASSERT_EQ(rows, sprite_count);
+
+    std::vector<rf::ecs::SpriteRenderer> kept_sprites;
+    std::vector<ecs::Entity> kept;
+    kept_sprites.reserve(sprite_count / 2u);
+    kept.reserve(sprite_count / 2u);
+
+    for (std::uint32_t index = 0; index < sprite_count; ++index)
+    {
+        if ((index % 2u) == 1u)
+        {
+            ASSERT_EQ(world.set_enabled(entities[index], false), ecs::EStatus::Ok);
+            EXPECT_TRUE(world.alive(entities[index]));
+            EXPECT_FALSE(world.is_enabled(entities[index]));
+        }
+        else
+        {
+            EXPECT_TRUE(world.is_enabled(entities[index]));
+            kept_sprites.push_back(sprites[index]);
+            kept.push_back(entities[index]);
+        }
+    }
+
+    ASSERT_EQ(world.living_count(), sprite_count);
+    ASSERT_EQ(world.query<const rf::ecs::SpriteRenderer>().count(), kept.size());
+
+    chunks = 0;
+    rows = 0;
+    world.query<const rf::ecs::SpriteRenderer>().each_chunk(
+        [&](std::uint32_t count,
+            const ecs::Entity* run_entities,
+            ecs::ColumnSpan<const rf::ecs::SpriteRenderer>)
+        {
+            ++chunks;
+            rows += count;
+
+            for (std::uint32_t local = 0; local < count; ++local)
+            {
+                EXPECT_TRUE(world.is_enabled(run_entities[local]));
+            }
+        });
+    ASSERT_GT(chunks, 1u);
+    ASSERT_EQ(rows, kept.size());
+
+    const std::vector<rf::core::SpriteInstance> expected = hand_scene(kept_sprites, kept);
+    std::vector<rf::core::MaterialDesc> materials;
+    Columns storage;
+    rf::core::RenderScene scene{};
+    storage.bind(scene, sprite_count, materials);
+    Columns first;
+    const std::uint32_t workers[] = {1u, 2u, 3u, 8u};
+
+    for (std::uint32_t count : workers)
+    {
+        rf::ecs::set_extract_workers_for_test(count);
+        ASSERT_EQ(rf::ecs::extract(world, scene), rf::core::EStatus::Ok);
+        ASSERT_TRUE(expect_sprites(scene, expected));
+
+        for (const ecs::Entity& disabled : entities)
+        {
+            if (world.is_enabled(disabled))
+            {
+                continue;
+            }
+
+            for (std::uint32_t index = 0; index < scene.sprite_count; ++index)
+            {
+                EXPECT_NE(scene.batch_keys[index].entity_index, disabled.index);
+            }
+        }
+
+        if (count == 1u)
+        {
+            first = storage;
+        }
+        else
+        {
+            expect_same_columns(storage, first, scene.sprite_count);
+        }
+    }
+}
+
 TEST(ExtractSprites, unordered_across_worker_boundary_still_sorts)
 {
     ExtractWorkerGuard guard;

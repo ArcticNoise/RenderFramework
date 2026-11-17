@@ -25,8 +25,7 @@ static_assert(std::is_member_function_pointer_v<decltype(&rf::core::CommandStrea
 static_assert(static_cast<std::uint8_t>(rf::core::ECommandType::Clear) == 1);
 static_assert(static_cast<std::uint8_t>(rf::core::ECommandType::SetCamera) == 2);
 static_assert(static_cast<std::uint8_t>(rf::core::ECommandType::DrawSprites) == 3);
-static_assert(sizeof(rf::core::GpuSpriteInstance) == 80);
-static_assert(sizeof(rf::core::GpuSpriteInstance) % 16 == 0);
+static_assert(sizeof(rf::core::GpuSpriteInstance) == 56);
 
 namespace
 {
@@ -264,12 +263,6 @@ namespace
         oracle.f32(instance.color_g);
         oracle.f32(instance.color_b);
         oracle.f32(instance.color_a);
-        oracle.f32(instance.normal_scale);
-        oracle.f32(instance.pad0);
-        oracle.f32(instance.pad1);
-        oracle.f32(instance.pad2);
-        oracle.f32(instance.pad3);
-        oracle.f32(instance.pad4);
     }
 
     rf::core::GpuSpriteInstance expected_instance(const rf::core::SpriteInstance& sprite)
@@ -293,7 +286,6 @@ namespace
         instance.color_g = canonical(sprite.color[1]);
         instance.color_b = canonical(sprite.color[2]);
         instance.color_a = canonical(sprite.color[3]);
-        instance.normal_scale = 1.0f;
         return instance;
     }
 
@@ -314,12 +306,6 @@ namespace
         EXPECT_EQ(bits(got.color_g), bits(expected.color_g));
         EXPECT_EQ(bits(got.color_b), bits(expected.color_b));
         EXPECT_EQ(bits(got.color_a), bits(expected.color_a));
-        EXPECT_EQ(bits(got.normal_scale), bits(1.0f));
-        EXPECT_EQ(bits(got.pad0), 0u);
-        EXPECT_EQ(bits(got.pad1), 0u);
-        EXPECT_EQ(bits(got.pad2), 0u);
-        EXPECT_EQ(bits(got.pad3), 0u);
-        EXPECT_EQ(bits(got.pad4), 0u);
     }
 
     rf::core::EStatus build(const rf::core::RenderScene& scene, rf::core::CommandStream& stream)

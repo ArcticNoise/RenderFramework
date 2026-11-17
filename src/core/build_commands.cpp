@@ -541,11 +541,20 @@ namespace
     bool instance_finite(const GpuSpriteInstance& instance)
     {
         const float fields[] = {
-            instance.world_xx, instance.world_xy, instance.world_tx,     instance.world_yx,
-            instance.world_yy, instance.world_ty, instance.u0,           instance.v0,
-            instance.u1,       instance.v1,       instance.color_r,      instance.color_g,
-            instance.color_b,  instance.color_a,  instance.normal_scale, instance.pad0,
-            instance.pad1,     instance.pad2,     instance.pad3,         instance.pad4,
+            instance.world_xx,
+            instance.world_xy,
+            instance.world_tx,
+            instance.world_yx,
+            instance.world_yy,
+            instance.world_ty,
+            instance.u0,
+            instance.v0,
+            instance.u1,
+            instance.v1,
+            instance.color_r,
+            instance.color_g,
+            instance.color_b,
+            instance.color_a,
         };
 
         for (const float value : fields)
@@ -1467,12 +1476,6 @@ namespace
         instance.color_g = canonical_float(green);
         instance.color_b = canonical_float(blue);
         instance.color_a = canonical_float(alpha);
-        instance.normal_scale = 1.0f;
-        instance.pad0 = 0.0f;
-        instance.pad1 = 0.0f;
-        instance.pad2 = 0.0f;
-        instance.pad3 = 0.0f;
-        instance.pad4 = 0.0f;
     }
 
     void run_scatter(ScatterJob* job)

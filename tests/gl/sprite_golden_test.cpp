@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -313,6 +314,25 @@ namespace
         return light;
     }
 
+    void fill_finite_edges(rf::core::GpuSpriteInstance& instance)
+    {
+        instance = {};
+        instance.world_xx = 0.0f;
+        instance.world_xy = std::bit_cast<float>(std::uint32_t{0x80000000u});
+        instance.world_tx = std::numeric_limits<float>::denorm_min();
+        instance.world_yx = -std::numeric_limits<float>::denorm_min();
+        instance.world_yy = std::numeric_limits<float>::max();
+        instance.world_ty = 1.0f;
+        instance.u0 = 0.0f;
+        instance.v0 = 0.0f;
+        instance.u1 = 1.0f;
+        instance.v1 = 1.0f;
+        instance.color_r = 1.0f;
+        instance.color_g = 1.0f;
+        instance.color_b = 1.0f;
+        instance.color_a = std::numeric_limits<float>::max();
+    }
+
     void fill_sprite(rf::core::GpuSpriteInstance& instance, float yy, float ty)
     {
         instance = {};
@@ -607,6 +627,59 @@ TEST(SpriteSubmit, draw_validation_covers_edges_without_gl)
     stream.materials = &material;
     stream.material_count = 1;
     EXPECT_EQ(small.submit(stream), rf::core::EStatus::OutOfCapacity);
+}
+
+TEST(SpriteSubmit, large_range_accepts_finite_edges_and_rejects_the_ends)
+{
+    // 4097 instances is 57358 floats. That crosses more than one validation
+    // block, and the last instance starts after a block boundary.
+    constexpr std::uint32_t count = 4097;
+    rf::gl::GlDevice device;
+    ASSERT_EQ(device.init(cpu_desc(1)), rf::core::EStatus::Ok);
+    std::vector<rf::core::GpuSpriteInstance> instances(count);
+
+    for (rf::core::GpuSpriteInstance& instance : instances)
+    {
+        fill_finite_edges(instance);
+    }
+
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(instances[0].world_xx), 0u);
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(instances[0].world_xy), 0x80000000u);
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(instances[0].world_tx) & 0x7f800000u, 0u);
+    EXPECT_NE(std::bit_cast<std::uint32_t>(instances[0].world_tx), 0u);
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(instances[count - 1u].world_yy),
+              std::bit_cast<std::uint32_t>(std::numeric_limits<float>::max()));
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(instances[count - 1u].color_a),
+              std::bit_cast<std::uint32_t>(std::numeric_limits<float>::max()));
+    rf::core::DrawSpritesCommand draw{};
+    draw.material = rf::core::MaterialHandle{0, 1};
+    draw.pipeline = rf::core::PipelineHandle{0, 1};
+    draw.instance_count = count;
+    rf::core::MaterialDesc material{};
+    material.normal = rf::core::TextureHandle{0, 1};
+    rf::core::CommandStream stream{};
+    stream.draws = &draw;
+    stream.draw_count = 1;
+    stream.instances = instances.data();
+    stream.instance_count = count;
+    stream.instance_capacity = count;
+    stream.viewport_width = 1;
+    stream.viewport_height = 1;
+    stream.camera.clip[15] = 1.0f;
+    stream.materials = &material;
+    stream.material_count = 1;
+    const std::uint64_t finite_hash = stream.command_hash();
+    EXPECT_EQ(device.submit(stream), rf::core::EStatus::OutOfCapacity);
+    EXPECT_EQ(stream.command_hash(), finite_hash);
+    instances[0].world_xx = std::numeric_limits<float>::quiet_NaN();
+    const std::uint64_t first_hash = stream.command_hash();
+    EXPECT_EQ(device.submit(stream), rf::core::EStatus::InvalidArgument);
+    EXPECT_EQ(stream.command_hash(), first_hash);
+    instances[0].world_xx = 0.0f;
+    instances[count - 1u].color_a = std::numeric_limits<float>::infinity();
+    const std::uint64_t last_hash = stream.command_hash();
+    EXPECT_EQ(device.submit(stream), rf::core::EStatus::InvalidArgument);
+    EXPECT_EQ(stream.command_hash(), last_hash);
 }
 
 TEST(SpriteGolden, files_match_the_lighting_formula)

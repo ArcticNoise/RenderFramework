@@ -22,7 +22,7 @@ Rendering.Backend.OpenGL  -->  Rendering.Core
 
 Core does not include `src/gl` or `<ecs/...>`. The ECS module does not include OpenGL. The backend does not include `<ecs/...>`.
 
-ECSFramework is a git submodule at `third_party/ECSFramework`, pin `5a3c92a2fe10d609532456c2f3bb6b3c86c5eb42`. CMake always consumes it with `add_subdirectory(third_party/ECSFramework)` and links `Rendering.ECS` to the alias `ECSFramework::ECSFramework`. That project's default artifact is a static library (`ECS_BUILD_SHARED` off). Configure fails when the checkout is absent.
+ECSFramework is a git submodule at `third_party/ECSFramework`, pin `3183d5b49925c8af32b42a3b3b083be2452f4820`. CMake always consumes it with `add_subdirectory(third_party/ECSFramework)` and links `Rendering.ECS` to the alias `ECSFramework::ECSFramework`. That project's default artifact is a static library (`ECS_BUILD_SHARED` off). Configure fails when the checkout is absent.
 
 ## Determinism contract
 
@@ -1702,7 +1702,7 @@ Proposed caps, used by those budgets: 256 lights, 16 lights per tile, 4 directio
 - `command_hash` is FNV-1a 64 over the canonical stream, on the calling thread. It does not call `World::state_hash()`. `ranges_used` is not part of that hash.
 - `GpuSpriteInstance` is 14 floats (56 bytes). The draw pipeline index is the blend slot: `Opaque` 0, `Alpha` 1, `Premultiplied` 2.
 - `thread_count == 1` fills instances on the caller and does not spawn. A greater count packs keys on `ranges_used` workers. A counting-sort scene, including one with at most 64 `(pass, layer, pipeline)` groups, writes `out.instances` from those workers using the stored sine and cosine. Every remaining scene sorts on the caller, fills scratch, and copies it. The caller hashes. `ranges_used` is `min(thread_count, sprite_count)` when there are sprites.
-- ECSFramework pin `5a3c92a2fe10d609532456c2f3bb6b3c86c5eb42`, target `ECSFramework::ECSFramework`, via `add_subdirectory`. `Rendering.ECS` always links that alias.
+- ECSFramework pin `3183d5b49925c8af32b42a3b3b083be2452f4820`, target `ECSFramework::ECSFramework`, via `add_subdirectory`. `Rendering.ECS` always links that alias.
 - `SceneBinding` stays, as a singleton, and is listed in `ExtractSprites`'s `Reads`. `singleton<T>()` returns `const T*`. `SystemContext` has no caller pointer.
 
 ## Open questions

@@ -30,7 +30,7 @@ Public headers are under `include/rf/`. `include/rf/rf.hpp` includes every publi
 
 ## ECSFramework
 
-`.gitmodules` records `third_party/ECSFramework` as `https://github.com/ArcticNoise/ECSFramework.git`. The gitlink is `5a3c92a2fe10d609532456c2f3bb6b3c86c5eb42`. Checkout:
+`.gitmodules` records `third_party/ECSFramework` as `https://github.com/ArcticNoise/ECSFramework.git`. The gitlink is `3183d5b49925c8af32b42a3b3b083be2452f4820`. Checkout:
 
 ```sh
 git submodule update --init third_party/ECSFramework
